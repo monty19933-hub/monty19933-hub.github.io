@@ -880,6 +880,11 @@
       visibility: hidden;
     }
 
+    /* A CSS shadow on a canvas is worked out again on every frame; the artwork has its own shadows. */
+    .icon-wrap.fx-live .weather-icon-canvas {
+      filter: none;
+    }
+
     /* Lightning lights up the whole tile; the level is set by the icon animator. */
     .icon-wrap.fx-live.stormy::after {
       content: "";
@@ -3540,7 +3545,7 @@
             });
             context.putImageData(out, 0, 0);
             const squareness = Math.min(w, h) / Math.max(w, h);
-            return { canvas, x: region.minX, y: region.minY, w, h, area: region.area, spins: region.area >= 12 && w <= 30 && h <= 30 && squareness > 0.55 };
+            return { canvas, x: region.minX, y: region.minY, w, h, area: region.area, spins: region.area >= 12 && w <= 40 && h <= 40 && squareness > 0.55 };
           });
       }
 
@@ -4232,11 +4237,11 @@
           };
           const opened = shrinkOrGrow(shrinkOrGrow(shrinkOrGrow(shrinkOrGrow(big, false), false), true), true);
           for (let index = 0; index < N; index += 1) big[index] = big[index] && opened[index] ? 1 : 0;
-          // Distance (up to 5) from the big light shapes.
+          // Distance (up to 7) from the big shapes.
           const reach = new Uint8Array(N).fill(9);
           let frontier = [];
           for (let index = 0; index < N; index += 1) if (big[index]) { reach[index] = 0; frontier.push(index); }
-          for (let step = 1; step <= 5; step += 1) {
+          for (let step = 1; step <= 7; step += 1) {
             const next = [];
             frontier.forEach((index) => {
               const x = index % S;
@@ -4253,7 +4258,14 @@
             });
             frontier = next;
           }
-          const stays = (index) => (solid[index] ? reach[index] <= 2 : reach[index] <= 4) || (warm[index] && !dark[index]);
+          // The dark shadow a cloud casts just below itself is the cloud's, however close a flake sits.
+          const stays = (index) => (solid[index] ? reach[index] <= 2 : reach[index] <= (shadowy(index) ? 7 : 4)) || (warm[index] && !dark[index]);
+          for (let index = 0; index < N; index += 1) {
+            if ((role[index] === 1 || role[index] === 2) && !solid[index] && shadowy(index) && reach[index] <= 7) {
+              role[index] = 0;
+              pieceId[index] = -1;
+            }
+          }
           for (let pass = 0; pass < 6; pass += 1) {
             const grown = [];
             for (let index = 0; index < N; index += 1) {
@@ -4481,17 +4493,52 @@
           });
         }
 
-        const rainSprites = rainRegions.length ? spritesFor(source, role, 1, pieceId) : [];
+        let rainSprites = rainRegions.length ? spritesFor(source, role, 1, pieceId) : [];
         const snowSprites = flakeCount ? spritesFor(source, role, 2, pieceId) : [];
+        if (rainSprites.length >= 4 && snowSprites.length) {
+          // Where a flake was painted over a drop only a sliver of the drop is left; it would fall as a stray speck.
+          const usual = median(rainSprites.map((sprite) => sprite.area));
+          const whole = rainSprites.filter((sprite) => sprite.area >= usual * 0.38);
+          if (whole.length >= rainSprites.length * 0.5) rainSprites = whole;
+        }
         const slopes = rainRegions.filter((region) => region.area >= 10).map(streakSlope).filter((value) => value !== null);
         const slope = Math.max(-0.9, Math.min(0.9, median(slopes)));
+        // How far the pattern must travel before it repeats: the rows keep their spacing, so the
+        // shower looks equally full at every moment instead of sliding out and starting over.
+        const loopOf = (sprites, height, apart = false) => {
+          const main = sprites.filter((sprite) => sprite.area >= 8);
+          if (!main.length) return height;
+          const tall = median(main.map((sprite) => sprite.h));
+          const tops = main.map((sprite) => sprite.y).sort((a, b) => a - b);
+          const rows = [[tops[0]]];
+          for (let index = 1; index < tops.length; index += 1) {
+            const row = rows[rows.length - 1];
+            if (tops[index] - row[0] > Math.max(4, tall * 0.45)) rows.push([tops[index]]);
+            else row.push(tops[index]);
+          }
+          const mean = (list) => list.reduce((total, value) => total + value, 0) / list.length;
+          const length = rows.length >= 2
+            ? ((mean(rows[rows.length - 1]) - mean(rows[0])) / (rows.length - 1)) * rows.length
+            : Math.max(tall * 1.6, height * 0.75);
+          let needed = main.reduce((most, sprite) => Math.max(most, sprite.h + 2), 12);
+          if (apart) {
+            // Big shapes (flakes): a repeat must clear whatever sits in the same column.
+            main.forEach((upper) => main.forEach((lower) => {
+              if (upper === lower) return;
+              const overlap = Math.min(upper.x + upper.w, lower.x + lower.w) - Math.max(upper.x, lower.x);
+              if (overlap < Math.min(upper.w, lower.w) * 0.3) return;
+              needed = Math.max(needed, lower.y + lower.h - upper.y + 2);
+            }));
+          }
+          return Math.max(needed, Math.min(height + 6, length));
+        };
         const topOf = (sprites) => sprites.reduce((value, sprite) => Math.min(value, sprite.y), S);
         const bottomOf = (sprites) => sprites.reduce((value, sprite) => Math.max(value, sprite.y + sprite.h), 0);
 
         return {
           body: layerFromData(bodyData),
-          rain: rainSprites.length ? { sprites: rainSprites, top: Math.max(0, topOf(rainSprites) - 5), bottom: Math.min(S, bottomOf(rainSprites) + 2), slope } : null,
-          snow: snowSprites.length ? { sprites: snowSprites, top: Math.max(0, Math.min(snowTop, topOf(snowSprites))), bottom: Math.min(S, bottomOf(snowSprites) + 3) } : null,
+          rain: rainSprites.length ? { sprites: rainSprites, top: Math.max(0, topOf(rainSprites) - 4), bottom: Math.min(S, bottomOf(rainSprites) + 4), slope, loop: loopOf(rainSprites, bottomOf(rainSprites) - topOf(rainSprites) + 8) } : null,
+          snow: snowSprites.length ? { sprites: snowSprites, top: Math.max(0, topOf(snowSprites) - 4), bottom: Math.min(S, bottomOf(snowSprites) + 5), loop: loopOf(snowSprites, bottomOf(snowSprites) - topOf(snowSprites) + 9, true) } : null,
           bolt: boltPixels.length ? { layer: layerFromData(copyPixels(source, boltPixels)) } : null,
           sun: sunInfo,
           debug: { role, opaque, notes }
@@ -4521,8 +4568,38 @@
         return Math.max(0, 0.5 * (1 - (local - 0.46) / 0.54));
       }
 
-      // Pieces fade away before the bottom edge of the picture can cut them off.
-      const edgeFade = (y, height) => Math.max(0, Math.min(1, 1 - (y + height - (S - 1)) / (height * 0.7)));
+      // Rain and snow are drawn here first, so the band they fall through can begin and end softly.
+      let scratch = null;
+      function softBand(context, scale, top, height, fadeTop, fadeBottom, paint) {
+        const size = Math.round(S * scale);
+        if (!scratch) scratch = new Map(); // one work surface per icon size in use
+        let surface = scratch.get(size);
+        if (!surface) { surface = makeCanvas(size, size); scratch.set(size, surface); }
+        const pen = surface.getContext("2d");
+        // Only the band itself is touched, which keeps this cheap when many icons are on screen.
+        const y0 = Math.max(0, Math.floor(top * scale));
+        const y1 = Math.min(size, Math.ceil((top + height) * scale));
+        if (y1 <= y0) return;
+        pen.setTransform(1, 0, 0, 1, 0, 0);
+        pen.globalCompositeOperation = "source-over";
+        pen.clearRect(0, y0, size, y1 - y0);
+        pen.save();
+        pen.beginPath();
+        pen.rect(0, y0, size, y1 - y0);
+        pen.clip();
+        pen.setTransform(scale, 0, 0, scale, 0, 0);
+        paint(pen);
+        const mask = pen.createLinearGradient(0, top, 0, top + height);
+        mask.addColorStop(0, "rgba(0, 0, 0, 0)");
+        mask.addColorStop(Math.min(0.4, fadeTop / height), "rgba(0, 0, 0, 1)");
+        mask.addColorStop(1 - Math.min(0.4, fadeBottom / height), "rgba(0, 0, 0, 1)");
+        mask.addColorStop(1, "rgba(0, 0, 0, 0)");
+        pen.globalCompositeOperation = "destination-in";
+        pen.fillStyle = mask;
+        pen.fillRect(0, top, S, height);
+        pen.restore();
+        context.drawImage(surface, 0, y0, size, y1 - y0, 0, y0 / scale, S, (y1 - y0) / scale);
+      }
 
       function draw(entry, seconds) {
         const { canvas, context, analysis, phase, speed } = entry;
@@ -4537,8 +4614,8 @@
 
         // Clouds float a little. A sun that could not be completed stays put, so the cloud must too.
         const floats = !still && (!sun || sun.turns);
-        const driftX = floats && !(sun && sun.alone) ? Math.sin(t * 0.5) * 1.15 : 0;
-        const driftY = floats && !(sun && sun.alone) ? Math.sin(t * 1.1) * 0.7 : 0;
+        const driftX = floats && !(sun && sun.alone) ? Math.sin(t * 0.55) * 1.7 : 0;
+        const driftY = floats && !(sun && sun.alone) ? Math.sin(t * 0.95) * 0.9 : 0;
 
         if (sun) {
           const { layer, shade, cx, cy, radius, turns } = sun;
@@ -4571,42 +4648,62 @@
         context.drawImage(analysis.body, driftX, driftY);
 
         if (analysis.rain) {
-          const { sprites, top, bottom, slope } = analysis.rain;
-          for (let index = 0; index < sprites.length; index += 1) {
-            const sprite = sprites[index];
-            const depth = index % 3; // three depths: the far drops are a little slower and fainter
-            const span = bottom - top + sprite.h;
-            const home = (sprite.y - (top - sprite.h)) / span;
-            const rate = 34 * speed * (depth === 1 ? 0.82 : depth === 2 ? 1.17 : 1);
-            const travel = still ? home : fraction(home + (t * rate) / span);
-            const y = top - sprite.h + travel * span;
-            const x = sprite.x + slope * (y - sprite.y) + driftX;
-            context.globalAlpha = still ? 1 : Math.min(1, travel / 0.1) * Math.min(1, (1 - travel) / 0.14) * (depth === 1 ? 0.88 : 1) * edgeFade(y, sprite.h);
-            context.drawImage(sprite.canvas, x, y);
-          }
-          context.globalAlpha = 1;
+          // The drops keep their arrangement and fall as one steady shower.
+          const { sprites, top, bottom, slope, loop } = analysis.rain;
+          const fall = still ? 0 : (t * 42 * speed) % loop;
+          // The same rows repeat above and below, so nothing jumps when the loop comes round.
+          const reach = still ? 0 : Math.ceil((bottom - top) / loop);
+          const paint = (pen) => {
+            for (let index = 0; index < sprites.length; index += 1) {
+              const sprite = sprites[index];
+              for (let copy = -reach; copy <= reach; copy += 1) {
+                const moved = fall + copy * loop;
+                const y = sprite.y + moved;
+                if (!still && (y > bottom || y + sprite.h < top)) continue;
+                pen.drawImage(sprite.canvas, sprite.x + slope * moved + driftX, y);
+              }
+            }
+          };
+          if (still) paint(context);
+          else softBand(context, scale, top, bottom - top, 5, 9, paint);
         }
 
         if (analysis.snow) {
-          const { sprites, top, bottom } = analysis.snow;
-          for (let index = 0; index < sprites.length; index += 1) {
-            const sprite = sprites[index];
-            const a = hash(index, 1);
-            const b = hash(index, 2);
-            const c = hash(index, 3);
-            const span = bottom - top + sprite.h;
-            const home = (sprite.y - (top - sprite.h)) / span;
-            const travel = still ? home : fraction(home + (t * (6.5 + a * 4.5) * speed) / span);
-            const y = top - sprite.h + travel * span;
-            const sway = still ? 0 : Math.sin(t * (0.9 + b * 0.9) + c * 6.283) * (1.3 + b * 1.7);
-            const turn = still || !sprite.spins ? 0 : Math.sin(t * (0.7 + a * 0.8) + c * 6.283) * 0.45;
-            context.globalAlpha = still ? 1 : Math.min(1, travel / 0.1) * Math.min(1, (1 - travel) / 0.22) * edgeFade(y, sprite.h);
-            context.save();
-            context.translate(sprite.x + sprite.w / 2 + sway, y + sprite.h / 2);
-            if (turn) context.rotate(turn);
-            context.drawImage(sprite.canvas, -sprite.w / 2, -sprite.h / 2);
-            context.restore();
-          }
+          // The flakes drift down together; each one sways and rocks a little in its own time.
+          const { sprites, top, bottom, loop } = analysis.snow;
+          const fall = still ? 0 : (t * 11.5 * speed) % loop;
+          const reach = still ? 0 : Math.ceil((bottom - top) / loop);
+          const common = still ? 0 : Math.sin(t * 1.25) * 2.3;
+          // A flake appears and melts away whole; it is never cut in half at the edge of the band.
+          const paint = (pen) => {
+            for (let index = 0; index < sprites.length; index += 1) {
+              const sprite = sprites[index];
+              const half = sprite.h / 2;
+              const b = hash(index, 2);
+              const c = hash(index, 3);
+              const sway = still ? 0 : common + Math.sin(t * (0.7 + b * 0.5) + c * 6.283) * 0.9;
+              const turn = still || !sprite.spins ? 0 : Math.sin(t * (0.9 + b * 0.5) + c * 6.283) * 0.3;
+              const x = sprite.x + sprite.w / 2 + sway + driftX;
+              for (let copy = -reach; copy <= reach; copy += 1) {
+                const y = sprite.y + sprite.h / 2 + fall + copy * loop;
+                if (!still) {
+                  const shown = Math.min(1, (y - top) / (half + 4), (bottom - y) / (half + 5));
+                  if (shown <= 0.02) continue;
+                  pen.globalAlpha = shown * shown * (3 - 2 * shown);
+                }
+                if (turn) {
+                  pen.save();
+                  pen.translate(x, y);
+                  pen.rotate(turn);
+                  pen.drawImage(sprite.canvas, -sprite.w / 2, -sprite.h / 2);
+                  pen.restore();
+                } else {
+                  pen.drawImage(sprite.canvas, x - sprite.w / 2, y - sprite.h / 2);
+                }
+              }
+            }
+          };
+          paint(context);
           context.globalAlpha = 1;
         }
 
@@ -4678,7 +4775,10 @@
               image.dataset.fx = "static";
               return;
             }
-            const canvas = makeCanvas(S * 2, S * 2);
+            // Drawn at the size the icon is shown (small icons in the hourly strip need far fewer pixels).
+            const shown = Math.max(wrap.clientWidth || 0, wrap.clientHeight || 0, image.clientWidth || 0) * (window.devicePixelRatio || 1);
+            const pixels = shown ? Math.max(96, Math.min(S * 2, Math.ceil(shown / 16) * 16)) : S * 2;
+            const canvas = makeCanvas(pixels, pixels);
             canvas.className = "weather-icon-canvas";
             canvas.setAttribute("aria-hidden", "true");
             image.insertAdjacentElement("afterend", canvas);
