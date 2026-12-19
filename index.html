@@ -3367,15 +3367,19 @@
     /* ------------------------------------------------------------------
        IconFX: animates the original icon artwork itself.
        Each PNG is split once (in the browser, by colour and shape) into
-       its parts - raindrops, snowflakes, lightning bolt, sun, and the
-       cloud/moon body - and those parts are redrawn every frame on a
-       canvas: drops fall out of the cloud, flakes drift, bolts flash,
-       the sun breathes. No artwork is replaced or redrawn by hand.
+       its parts - every raindrop, every snowflake, the lightning bolt,
+       the sun, and the cloud/moon body - and those parts are redrawn
+       every frame on a canvas: each drop falls on its own track out of
+       the cloud, each flake drifts and tumbles, bolts strike at uneven
+       intervals, clouds float, and the sun turns behind its cloud.
+       No artwork is replaced or redrawn by hand. The part of a sun that
+       a cloud hides is filled in from the sun's own visible pixels.
        If the browser will not let the page read the pixels (for example
        when opened straight from disk), the plain icon stays in place.
        ------------------------------------------------------------------ */
     const IconFX = (() => {
       const S = 128;
+      const N = S * S;
       const analyses = new Map();
       const live = new Set();
       const reduceMotion = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
@@ -3408,10 +3412,10 @@
 
       // Connected regions (8-way) of every pixel where mask[i] is set.
       function labelRegions(mask) {
-        const labels = new Int32Array(S * S).fill(-1);
+        const labels = new Int32Array(N).fill(-1);
         const regions = [];
         const stack = [];
-        for (let start = 0; start < S * S; start += 1) {
+        for (let start = 0; start < N; start += 1) {
           if (!mask[start] || labels[start] !== -1) continue;
           const id = regions.length;
           const region = { id, area: 0, minX: S, maxX: 0, minY: S, maxY: 0, sumX: 0, sumY: 0, pixels: [] };
@@ -3450,19 +3454,6 @@
         return { labels, regions };
       }
 
-      function boundsOf(indices) {
-        const box = { minX: S, maxX: 0, minY: S, maxY: 0 };
-        indices.forEach((index) => {
-          const x = index % S;
-          const y = (index - x) / S;
-          if (x < box.minX) box.minX = x;
-          if (x > box.maxX) box.maxX = x;
-          if (y < box.minY) box.minY = y;
-          if (y > box.maxY) box.maxY = y;
-        });
-        return box;
-      }
-
       // Slope (x per y) of a streak-shaped region, so drops fall along their own slant.
       function streakSlope(region) {
         let sxx = 0;
@@ -3485,20 +3476,72 @@
         return sorted[Math.floor(sorted.length / 2)];
       }
 
-      function layerFrom(source, indices) {
+      // A full-size layer from a full-size RGBA buffer.
+      function layerFromData(data) {
         const canvas = makeCanvas(S, S);
-        if (!indices.length) return canvas;
         const context = canvas.getContext("2d");
         const out = context.createImageData(S, S);
-        indices.forEach((index) => {
-          const o = index * 4;
-          out.data[o] = source[o];
-          out.data[o + 1] = source[o + 1];
-          out.data[o + 2] = source[o + 2];
-          out.data[o + 3] = source[o + 3];
-        });
+        out.data.set(data);
         context.putImageData(out, 0, 0);
         return canvas;
+      }
+
+      function copyPixels(source, indices, target = new Uint8ClampedArray(N * 4)) {
+        indices.forEach((index) => {
+          const o = index * 4;
+          target[o] = source[o];
+          target[o + 1] = source[o + 1];
+          target[o + 2] = source[o + 2];
+          target[o + 3] = source[o + 3];
+        });
+        return target;
+      }
+
+      // One small cut-out per piece of the given role (one raindrop, one snowflake), each with
+      // the outline and shadow that grew onto it.
+      function spritesFor(source, role, value, pieceId) {
+        const byPiece = new Map();
+        for (let index = 0; index < N; index += 1) {
+          if (role[index] !== value) continue;
+          const x = index % S;
+          const y = (index - x) / S;
+          let region = byPiece.get(pieceId[index]);
+          if (!region) {
+            region = { area: 0, minX: S, maxX: 0, minY: S, maxY: 0, sumX: 0, pixels: [] };
+            byPiece.set(pieceId[index], region);
+          }
+          region.area += 1;
+          region.sumX += x;
+          region.pixels.push(index);
+          if (x < region.minX) region.minX = x;
+          if (x > region.maxX) region.maxX = x;
+          if (y < region.minY) region.minY = y;
+          if (y > region.maxY) region.maxY = y;
+        }
+        return [...byPiece.values()]
+          .map((region) => { region.cx = region.sumX / region.area; return region; })
+          .filter((region) => region.area >= 3)
+          .sort((a, b) => a.cx - b.cx)
+          .map((region) => {
+            const w = region.maxX - region.minX + 1;
+            const h = region.maxY - region.minY + 1;
+            const canvas = makeCanvas(w, h);
+            const context = canvas.getContext("2d");
+            const out = context.createImageData(w, h);
+            region.pixels.forEach((index) => {
+              const x = index % S;
+              const y = (index - x) / S;
+              const o = ((y - region.minY) * w + (x - region.minX)) * 4;
+              const s = index * 4;
+              out.data[o] = source[s];
+              out.data[o + 1] = source[s + 1];
+              out.data[o + 2] = source[s + 2];
+              out.data[o + 3] = source[s + 3];
+            });
+            context.putImageData(out, 0, 0);
+            const squareness = Math.min(w, h) / Math.max(w, h);
+            return { canvas, x: region.minX, y: region.minY, w, h, area: region.area, spins: region.area >= 12 && w <= 30 && h <= 30 && squareness > 0.55 };
+          });
       }
 
       function hintsFor(url) {
@@ -3512,8 +3555,292 @@
           bolt: /thunder|lightning|t-storm|tstorm/.test(name),
           rain: /rain|shower|drizzle|thunder|storm|mix|sleet|flood/.test(name),
           frozen: /snow|flurr|sleet|wintry|blizzard|hail|pellet|mix|thundersnow/.test(name),
-          plainSun: /^(sunny|mostly sunny|fair \(day\)|mainly sunny)\.png$/.test(name)
+          plainSun: /^(sunny|mostly sunny|fair \(day\)|mainly sunny)\.png$/.test(name),
+          hot: /\bhot\b/.test(name),
+          lettered: /\b(hot|freezing|frigid|icy|wind|windy)\b/.test(name)
         };
+      }
+
+      const luminance = (data, offset) => 0.3 * data[offset] + 0.59 * data[offset + 1] + 0.11 * data[offset + 2];
+
+      /* The sun is drawn as a regular star: turn it by one ray, or flip it left to right, and it lands
+         on itself. So whatever a cloud hides can be filled in from the matching visible places, which
+         gives a whole sun that can turn behind the cloud. The shadow a cloud casts on the sun is lifted
+         off and left with the cloud. Returns null when the artwork does not allow it. */
+      function rebuildSun(source, role, solid, notes) {
+        const sunList = [];
+        let minX = S;
+        let maxX = 0;
+        let minY = S;
+        let maxY = 0;
+        for (let index = 0; index < N; index += 1) {
+          if (role[index] !== 4) continue;
+          sunList.push(index);
+          const x = index % S;
+          const y = (index - x) / S;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+        if (sunList.length < 500) { notes.push("sun too small"); return null; }
+
+        // 1 = sun, 0 = something in front of it, -1 = empty.
+        const state = (px, py) => {
+          if (px < 0 || py < 0 || px >= S || py >= S) return -1;
+          const index = py * S + px;
+          if (role[index] === 4) return 1;
+          return solid[index] ? 0 : -1;
+        };
+        const turnBy = (angle, flip) => {
+          const c = Math.cos(angle);
+          const s = Math.sin(angle);
+          return flip ? [-c, -s, -s, c] : [c, -s, s, c];
+        };
+        // How well the visible sun lands on itself under the given moves, about the given centre.
+        const score = (transforms, cx, cy, step, fromRadius = 0) => {
+          let match = 0;
+          let miss = 0;
+          for (let k = 0; k < sunList.length; k += step) {
+            const index = sunList[k];
+            const dx = index % S + 0.5 - cx;
+            const dy = ((index / S) | 0) + 0.5 - cy;
+            if (fromRadius && dx * dx + dy * dy < fromRadius * fromRadius) continue;
+            for (let n = 0; n < transforms.length; n += 1) {
+              const tr = transforms[n];
+              const found = state(Math.floor(cx + tr[0] * dx + tr[1] * dy), Math.floor(cy + tr[2] * dx + tr[3] * dy));
+              if (found === 1) match += 1;
+              else if (found === -1) miss += 1;
+            }
+          }
+          return { match, miss, value: match - 2 * miss, share: match + miss ? miss / (match + miss) : 1 };
+        };
+        const findCentre = (transforms, from, steps) => {
+          let best = { cx: from.cx, cy: from.cy, value: -Infinity };
+          steps.forEach(([range, stride, sampling]) => {
+            const origin = { cx: best.cx, cy: best.cy };
+            best.value = score(transforms, origin.cx, origin.cy, sampling).value;
+            for (let oy = -range; oy <= range; oy += stride) {
+              for (let ox = -range; ox <= range; ox += stride) {
+                const result = score(transforms, origin.cx + ox, origin.cy + oy, sampling);
+                if (result.value > best.value) best = { cx: origin.cx + ox, cy: origin.cy + oy, value: result.value };
+              }
+            }
+          });
+          return best;
+        };
+        const reachFrom = (centre) => sunList.reduce((reach, index) => Math.max(reach, Math.hypot(index % S + 0.5 - centre.cx, ((index / S) | 0) + 0.5 - centre.cy)), 0) + 0.5;
+        const rayTurn = (count) => [turnBy((Math.PI * 2) / count, false), turnBy((-Math.PI * 2) / count, false)];
+        const counts = [32, 24, 20, 16, 12, 8];
+
+        // Centre first, from quarter turns and mirror images; then the number of rays, judged on the rays alone.
+        const quarter = [turnBy(Math.PI, false), turnBy(Math.PI / 2, false), turnBy(-Math.PI / 2, false),
+          turnBy(0, true), turnBy(Math.PI, true), turnBy(Math.PI / 2, true), turnBy(-Math.PI / 2, true)];
+        let centre = findCentre(quarter, { cx: (minX + maxX + 1) / 2, cy: (minY + maxY + 1) / 2 }, [[18, 2, 5], [2, 1, 3], [0.5, 0.5, 1]]);
+        const pickFold = (at) => {
+          const outer = reachFrom(at) * 0.6;
+          const shares = counts.map((count) => score(rayTurn(count), at.cx, at.cy, 1, outer).share);
+          const least = Math.min(...shares);
+          const index = shares.findIndex((share) => share <= 0.27 && share <= least + 0.035);
+          return index < 0 ? { fold: 4, share: least } : { fold: counts[index], share: shares[index] };
+        };
+        let { fold, share } = pickFold(centre);
+        if (fold === 4 && score(quarter, centre.cx, centre.cy, 1).share > 0.15) {
+          // Mostly hidden sun: the quarter turns had too little to go on. Try each ray count for a centre nearby.
+          [16, 12, 8, 24, 20, 32].some((count) => {
+            const found = findCentre([...rayTurn(count), turnBy(0, true)], centre, [[8, 1, 3]]);
+            const outer = reachFrom(found) * 0.6;
+            const result = score(rayTurn(count), found.cx, found.cy, 1, outer);
+            if (result.share > 0.12 || result.match < 300) return false;
+            fold = count;
+            share = result.share;
+            centre = found;
+            return true;
+          });
+        }
+        const transforms = [];
+        for (let k = 0; k < fold; k += 1) {
+          if (k) transforms.push(turnBy((Math.PI * 2 * k) / fold, false));
+          transforms.push(turnBy((Math.PI * 2 * k) / fold, true));
+        }
+        centre = findCentre(transforms, centre, [[1, 0.5, 2]]);
+        const { cx, cy } = centre;
+        const final = score(transforms, cx, cy, 1);
+        notes.push(`sun n=${sunList.length} fold=${fold} rays=${(share * 100).toFixed(0)}% c=${cx.toFixed(1)},${cy.toFixed(1)} miss=${(final.share * 100).toFixed(0)}%`);
+        if (final.share > 0.175 || final.match < sunList.length) return null;
+        const radius = reachFrom(centre);
+
+        // Sun pixels close to whatever sits in front may carry that thing's shadow.
+        const near = new Uint8Array(N);
+        for (let index = 0; index < N; index += 1) {
+          if (role[index] === 4 || !solid[index]) continue;
+          const x = index % S;
+          const y = (index - x) / S;
+          for (let dy = -6; dy <= 6; dy += 1) {
+            for (let dx = -6; dx <= 6; dx += 1) {
+              const nx = x + dx;
+              const ny = y + dy;
+              if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+              if (role[ny * S + nx] === 4) near[ny * S + nx] = 1;
+            }
+          }
+        }
+
+        const sample = { r: 0, g: 0, b: 0, count: 0, clean: 0, empty: 0 };
+        // Average colour of the matching places for pixel (x, y); places clear of shadows are preferred.
+        const lookUp = (x, y) => {
+          const dx = x + 0.5 - cx;
+          const dy = y + 0.5 - cy;
+          let r = 0, g = 0, b = 0, count = 0;
+          let cr = 0, cg = 0, cb = 0, clean = 0;
+          let empty = 0;
+          for (let n = 0; n < transforms.length; n += 1) {
+            const tr = transforms[n];
+            const px = Math.floor(cx + tr[0] * dx + tr[1] * dy);
+            const py = Math.floor(cy + tr[2] * dx + tr[3] * dy);
+            const found = state(px, py);
+            if (found === -1) empty += 1;
+            if (found !== 1) continue;
+            const at = py * S + px;
+            const o = at * 4;
+            r += source[o]; g += source[o + 1]; b += source[o + 2]; count += 1;
+            if (!near[at]) { cr += source[o]; cg += source[o + 1]; cb += source[o + 2]; clean += 1; }
+          }
+          sample.count = count;
+          sample.clean = clean;
+          sample.empty = empty;
+          if (clean) { sample.r = cr / clean; sample.g = cg / clean; sample.b = cb / clean; }
+          else if (count) { sample.r = r / count; sample.g = g / count; sample.b = b / count; }
+          return sample;
+        };
+
+        // The sun's usual colour at each distance from the centre, from places clear of shadows.
+        // It stands in wherever no matching place is clear.
+        const rings = Math.ceil(radius) + 2;
+        const ring = Array.from({ length: rings }, () => ({ r: 0, g: 0, b: 0, count: 0 }));
+        sunList.forEach((index) => {
+          if (near[index]) return;
+          const o = index * 4;
+          if (source[o + 3] < 250) return;
+          const bin = ring[Math.min(rings - 1, Math.round(Math.hypot(index % S + 0.5 - cx, ((index / S) | 0) + 0.5 - cy)))];
+          bin.r += source[o]; bin.g += source[o + 1]; bin.b += source[o + 2]; bin.count += 1;
+        });
+        const usual = (distance) => {
+          const at = Math.min(rings - 1, Math.round(distance));
+          for (let step = 0; step < rings; step += 1) {
+            const outer = ring[at + step];
+            if (outer && outer.count >= 3) return outer;
+            const inner = ring[at - step];
+            if (inner && inner.count >= 3) return inner;
+          }
+          return null;
+        };
+
+        const data = copyPixels(source, sunList);
+        const shadows = [];
+        const unknown = [];
+        const middle = { r: 0, g: 0, b: 0, count: 0 }; // typical colour of the sun's face
+        const x0 = Math.max(0, Math.floor(cx - radius));
+        const x1 = Math.min(S - 1, Math.ceil(cx + radius));
+        const y0 = Math.max(0, Math.floor(cy - radius));
+        const y1 = Math.min(S - 1, Math.ceil(cy + radius));
+        for (let y = y0; y <= y1; y += 1) {
+          for (let x = x0; x <= x1; x += 1) {
+            const distance = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
+            if (distance > radius) continue;
+            const index = y * S + x;
+            const o = index * 4;
+            if (role[index] === 4) {
+              if (!near[index]) {
+                if (distance < radius * 0.5) { middle.r += source[o]; middle.g += source[o + 1]; middle.b += source[o + 2]; middle.count += 1; }
+                continue;
+              }
+              // A sun pixel darker than its clean counterparts is the sun seen through a shadow:
+              // the sun gets its clean colour back and the shadow stays behind with the cloud.
+              const ref = lookUp(x, y);
+              if (!ref.clean) {
+                const bin = usual(distance);
+                if (!bin || distance > radius * 0.72) continue;
+                ref.r = bin.r / bin.count; ref.g = bin.g / bin.count; ref.b = bin.b / bin.count;
+              }
+              const refLum = 0.3 * ref.r + 0.59 * ref.g + 0.11 * ref.b;
+              const own = luminance(source, o);
+              if (refLum > 40 && own < refLum * 0.93) {
+                data[o] = ref.r; data[o + 1] = ref.g; data[o + 2] = ref.b; data[o + 3] = 255;
+                shadows.push([index, Math.min(0.92, 1 - own / refLum)]);
+              }
+            } else if (solid[index]) {
+              const ref = lookUp(x, y);
+              const total = ref.count + ref.empty;
+              if (ref.count && ref.count >= ref.empty) {
+                if (!ref.clean && distance <= radius * 0.72) {
+                  const bin = usual(distance);
+                  if (bin) { ref.r = bin.r / bin.count; ref.g = bin.g / bin.count; ref.b = bin.b / bin.count; }
+                }
+                data[o] = ref.r; data[o + 1] = ref.g; data[o + 2] = ref.b;
+                data[o + 3] = Math.min(255, 130 + (ref.count / total - 0.5) * 500);
+              } else if (!total) {
+                unknown.push(index);
+              }
+            }
+          }
+        }
+
+        // Places hidden at every turn never come into view; they only need a plain sun colour
+        // so nothing shows through at the cloud's edge.
+        if (unknown.length) {
+          if (!middle.count) {
+            sunList.forEach((index) => {
+              if (near[index]) return;
+              const o = index * 4;
+              middle.r += source[o]; middle.g += source[o + 1]; middle.b += source[o + 2]; middle.count += 1;
+            });
+          }
+          const fill = middle.count ? [middle.r / middle.count, middle.g / middle.count, middle.b / middle.count] : [250, 205, 70];
+          unknown.forEach((index) => {
+            const o = index * 4;
+            const distance = Math.hypot(index % S + 0.5 - cx, ((index / S) | 0) + 0.5 - cy);
+            const bin = distance <= radius * 0.72 ? usual(distance) : null;
+            if (bin) { data[o] = bin.r / bin.count; data[o + 1] = bin.g / bin.count; data[o + 2] = bin.b / bin.count; }
+            else { data[o] = fill[0]; data[o + 1] = fill[1]; data[o + 2] = fill[2]; }
+            data[o + 3] = 255;
+          });
+        }
+
+        // Soften the join between the sun's own pixels and the filled-in ones.
+        const filled = [];
+        for (let y = y0; y <= y1; y += 1) {
+          for (let x = x0; x <= x1; x += 1) {
+            const index = y * S + x;
+            if (role[index] !== 4 && data[index * 4 + 3] === 255) filled.push(index);
+          }
+        }
+        for (let pass = 0; pass < 4; pass += 1) {
+          const next = filled.map((index) => {
+            const x = index % S;
+            const y = (index - x) / S;
+            let r = 0, g = 0, b = 0, count = 0;
+            for (let dy = -1; dy <= 1; dy += 1) {
+              for (let dx = -1; dx <= 1; dx += 1) {
+                const nx = x + dx;
+                const ny = y + dy;
+                if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+                const o = (ny * S + nx) * 4;
+                if (data[o + 3] !== 255) continue;
+                r += data[o]; g += data[o + 1]; b += data[o + 2]; count += 1;
+              }
+            }
+            return count ? [r / count, g / count, b / count] : null;
+          });
+          filled.forEach((index, order) => {
+            if (!next[order]) return;
+            const o = index * 4;
+            data[o] = next[order][0]; data[o + 1] = next[order][1]; data[o + 2] = next[order][2];
+          });
+        }
+
+        notes.push(`unknown=${unknown.length} shadows=${shadows.length}`);
+        return { layer: layerFromData(data), data, cx, cy, radius, shadows };
       }
 
       function analyze(image, url = "") {
@@ -3528,13 +3855,13 @@
           return null;
         }
 
-        const N = S * S;
         const opaque = new Uint8Array(N);   // anything visible
         const solid = new Uint8Array(N);    // the artwork itself, without soft shadows
         const blue = new Uint8Array(N);
         const yellow = new Uint8Array(N);
         const warm = new Uint8Array(N);
         const dark = new Uint8Array(N);
+        const inky = new Uint8Array(N);     // near-black outlines
         let solidArea = 0;
 
         for (let index = 0; index < N; index += 1) {
@@ -3562,6 +3889,7 @@
             if (hue < 0) hue += 360;
           }
           if (max < 95) dark[index] = 1;
+          if (max < 62) inky[index] = 1;
           if (hue >= 165 && hue <= 258 && saturation >= 0.24 && b >= 95) blue[index] = 1;
           else if (hue >= 10 && hue <= 68 && saturation >= 0.42) {
             warm[index] = 1;
@@ -3571,14 +3899,30 @@
 
         if (!solidArea) return null;
 
+        const notes = [];
         const role = new Uint8Array(N); // 0 body, 1 rain, 2 snow, 3 bolt, 4 sun
+        const pieceTop = new Int16Array(N).fill(-1); // top row of the drop or flake a pixel belongs to
         const count = (region, mask) => region.pixels.reduce((total, index) => total + mask[index], 0);
         const unassigned = (mask) => {
           const out = new Uint8Array(N);
           for (let index = 0; index < N; index += 1) if (mask[index] && role[index] === 0) out[index] = 1;
           return out;
         };
-        const assign = (region, value) => region.pixels.forEach((index) => { role[index] = value; });
+        // A soft pixel that is a shadow (dark), as against a pale glow such as the moon's halo.
+        const shadowy = (index) => !solid[index] && Math.max(source[index * 4], source[index * 4 + 1], source[index * 4 + 2]) < 90;
+        const pieceId = new Int32Array(N).fill(-1); // which drop or flake a pixel belongs to
+        const tucked = [];                           // per piece: its top disappears under the cloud
+        const boxes = [];                            // per piece: where it was first found
+        const assign = (region, value) => {
+          region.piece = tucked.length;
+          tucked.push(false);
+          boxes.push([region.minX, region.minY, region.maxX, region.maxY]);
+          region.pixels.forEach((index) => {
+            role[index] = value;
+            pieceTop[index] = region.minY;
+            pieceId[index] = region.piece;
+          });
+        };
 
         // 1. Sun: the one large warm-coloured shape.
         let sun = null;
@@ -3617,56 +3961,347 @@
         const rainRegions = [];
         if (hints.rain) {
           const blueRegions = labelRegions(unassigned(blue)).regions.filter((region) => region.area >= 3 && region.cy >= S * 0.4);
-          if (blueRegions.length >= 2 && median(blueRegions.map((region) => region.area)) <= 190) {
+          const usual = median(blueRegions.map((region) => region.area));
+          const middleRow = median(blueRegions.map((region) => region.cy));
+          if (blueRegions.length >= 2 && usual <= 190) {
             blueRegions.forEach((region) => {
               if (region.area > 440) return;
+              // Blue lettering ("ICY") is painted on the cloud; drops hang in the open below it.
+              if (hints.lettered && region.cy < middleRow && region.area >= 60) {
+                const own = new Set(region.pixels);
+                let around = 0;
+                let filled = 0;
+                for (let y = Math.max(0, region.minY - 3); y <= Math.min(S - 1, region.maxY + 3); y += 1) {
+                  for (let x = Math.max(0, region.minX - 3); x <= Math.min(S - 1, region.maxX + 3); x += 1) {
+                    const index = y * S + x;
+                    if (own.has(index)) continue;
+                    around += 1;
+                    if (solid[index] && !blue[index]) filled += 1;
+                  }
+                }
+                notes.push(`blue ${region.area}@${Math.round(region.cx)},${Math.round(region.cy)} ${(filled / around).toFixed(2)}`);
+                if (around && filled / around > 0.6) { notes.push(`letter ${region.area} ${(filled / around).toFixed(2)}`); return; }
+              }
               assign(region, 1);
               rainRegions.push(region);
             });
           }
         }
 
-        // 4. Snowflakes, pellets and hail: small free shapes under the cloud.
-        const snowRegions = [];
+        // 4. Snowflakes, pellets and hail: small light shapes under the cloud. Flakes are told apart
+        //    from the cloud by the dark outline between them, so a flake that touches the cloud still counts.
+        const loose = new Uint8Array(N); // crumbs of a flake too small to be a piece on their own
         let snowTop = S;
+        let flakeCount = 0;
         if (hints.frozen) {
-          const rest = labelRegions(unassigned(solid)).regions;
-          const main = rest.reduce((best, region) => (!best || region.area > best.area ? region : best), null);
+          const whole = labelRegions(unassigned(solid)).regions;
+          const main = whole.reduce((found, region) => (!found || region.area > found.area ? region : found), null);
           const floor = main ? Math.min(S * 0.56, main.cy + (main.maxY - main.cy) * 0.35) : S * 0.5;
           // Flakes fall from just inside the cloud base, so they appear from behind it.
           snowTop = main ? Math.round(main.cy + (main.maxY - main.cy) * 0.45) : Math.round(S * 0.5);
-          rest.forEach((region) => {
-            if (region === main || region.area < 5 || region.area > 330) return;
-            if (region.cy < floor || region.maxY - region.minY > 36 || region.maxX - region.minX > 40) return;
+          const light = new Uint8Array(N);
+          for (let index = 0; index < N; index += 1) if (solid[index] && !dark[index] && role[index] === 0) light[index] = 1;
+          const lightRegions = labelRegions(light);
+          const cloud = lightRegions.regions.reduce((found, region) => (!found || region.area > found.area ? region : found), null);
+          // Flakes drawn against the cloud edge: everything thin that sticks out of the cloud low down.
+          if (cloud) {
+            const inCloud = new Uint8Array(N);
+            cloud.pixels.forEach((index) => { inCloud[index] = 1; });
+            const disc = [];
+            for (let dy = -3; dy <= 3; dy += 1) for (let dx = -3; dx <= 3; dx += 1) if (dx * dx + dy * dy <= 10) disc.push([dx, dy]);
+            const eroded = new Uint8Array(N);
+            cloud.pixels.forEach((index) => {
+              const x = index % S;
+              const y = (index - x) / S;
+              eroded[index] = disc.every(([dx, dy]) => x + dx >= 0 && y + dy >= 0 && x + dx < S && y + dy < S && inCloud[(y + dy) * S + x + dx]) ? 1 : 0;
+            });
+            // Only the big solid masses count as cloud (or moon); the solid hub of a flake does not.
+            const masses = labelRegions(eroded).regions;
+            const biggest = masses.reduce((size, region) => Math.max(size, region.area), 0);
+            masses.forEach((region) => {
+              if (region.area < Math.max(60, biggest * 0.12)) region.pixels.forEach((index) => { eroded[index] = 0; });
+            });
+            const thin = new Uint8Array(N);
+            cloud.pixels.forEach((index) => {
+              const x = index % S;
+              const y = (index - x) / S;
+              if (y < floor - 4) return;
+              thin[index] = disc.some(([dx, dy]) => x + dx >= 0 && y + dy >= 0 && x + dx < S && y + dy < S && eroded[(y + dy) * S + x + dx]) ? 0 : 1;
+            });
+            const hugsCloud = (index) => {
+              const x = index % S;
+              const y = (index - x) / S;
+              for (let dy = -3; dy <= 3; dy += 1) {
+                for (let dx = -3; dx <= 3; dx += 1) {
+                  const nx = x + dx;
+                  const ny = y + dy;
+                  if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+                  if (inCloud[ny * S + nx] && !thin[ny * S + nx] && ny >= floor - 4) return 1;
+                  if (inCloud[ny * S + nx] && ny < floor - 4) return 1;
+                }
+              }
+              return 0;
+            };
+            labelRegions(thin).regions.forEach((region) => {
+              const width = region.maxX - region.minX + 1;
+              const height = region.maxY - region.minY + 1;
+              if (region.area < 60 || region.area > 330 || width < 6 || height < 6 || width > 30 || height > 30 || region.cy < floor) return;
+              const hug = region.pixels.reduce((total, index) => total + hugsCloud(index), 0) / region.area;
+              notes.push(`thin ${region.area}@${Math.round(region.cx)},${Math.round(region.cy)} ${width}x${height} hug=${hug.toFixed(2)}`);
+              if (hug > 0.55) return;
+              assign(region, 2);
+              flakeCount += 1;
+            });
+          }
+          lightRegions.regions.forEach((region) => {
+            if (region === cloud || region.cy < floor) return;
+            if (region.area > 330 || region.maxY - region.minY > 36 || region.maxX - region.minX > 40) return;
+            // A light patch that sits inside the cloud is a highlight, not a flake.
+            let around = 0;
+            let filled = 0;
+            for (let y = Math.max(0, region.minY - 3); y <= Math.min(S - 1, region.maxY + 3); y += 1) {
+              for (let x = Math.max(0, region.minX - 3); x <= Math.min(S - 1, region.maxX + 3); x += 1) {
+                const index = y * S + x;
+                if (lightRegions.labels[index] === region.id) continue;
+                around += 1;
+                if (solid[index] && role[index] === 0) filled += 1;
+              }
+            }
+            if (region.area >= 5) notes.push(`light ${region.area}@${Math.round(region.cx)},${Math.round(region.cy)} fill=${(filled / around).toFixed(2)}`);
+            if (around && filled / around > 0.45) return;
+            if (region.area <= 40) {
+              // The white glint on a drop or an ice pellet goes with it.
+              const beside = new Map();
+              region.pixels.forEach((index) => {
+                const x = index % S;
+                const y = (index - x) / S;
+                for (let dy = -1; dy <= 1; dy += 1) {
+                  for (let dx = -1; dx <= 1; dx += 1) {
+                    const nx = x + dx;
+                    const ny = y + dy;
+                    if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+                    const next = ny * S + nx;
+                    if (role[next] === 1) beside.set(pieceId[next], (beside.get(pieceId[next]) || 0) + 1);
+                  }
+                }
+              });
+              let owner = -1;
+              let most = 3;
+              beside.forEach((touches, id) => { if (touches > most) { most = touches; owner = id; } });
+              if (owner >= 0) {
+                region.pixels.forEach((index) => {
+                  role[index] = 1;
+                  pieceId[index] = owner;
+                  pieceTop[index] = boxes[owner][1];
+                });
+                return;
+              }
+            }
+            if (region.area < 5) {
+              region.pixels.forEach((index) => { loose[index] = 1; });
+              return;
+            }
             assign(region, 2);
-            snowRegions.push(region);
+            flakeCount += 1;
           });
         }
 
-        // 5. Soft edges and shadows travel with the piece they belong to.
-        for (let pass = 0; pass < 2; pass += 1) {
+        // 5. Outlines, soft edges and shadows travel with the drop or flake they belong to,
+        //    but never the outline of the cloud itself.
+        const lightBodyBeside = (x, y) => {
+          for (let dy = -1; dy <= 1; dy += 1) {
+            for (let dx = -1; dx <= 1; dx += 1) {
+              const nx = x + dx;
+              const ny = y + dy;
+              if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+              const next = ny * S + nx;
+              if (solid[next] && !dark[next] && role[next] === 0 && !loose[next]) return true;
+            }
+          }
+          return false;
+        };
+        rainRegions.forEach((region) => {
+          tucked[region.piece] = region.pixels.some((index) => {
+            const x = index % S;
+            const y = (index - x) / S;
+            if (y > region.minY + 1) return false;
+            for (let dy = 1; dy <= 5; dy += 1) {
+              for (let dx = -1; dx <= 1; dx += 1) {
+                const nx = x + dx;
+                const ny = y - dy;
+                if (nx < 0 || ny < 0 || nx >= S) continue;
+                const next = ny * S + nx;
+                if (solid[next] && !dark[next] && !blue[next] && role[next] === 0) return true;
+              }
+            }
+            return false;
+          });
+        });
+        for (let pass = 0; pass < 3; pass += 1) {
           const grown = [];
           for (let index = 0; index < N; index += 1) {
-            if (!opaque[index] || solid[index] || role[index] !== 0) continue;
+            if (!opaque[index] || role[index] !== 0) continue;
+            const soft = !solid[index];
+            if (!soft && !dark[index] && !loose[index]) continue;
+            if (soft && pass > 0 && !shadowy(index)) continue; // a pale soft edge only right beside the piece
             const x = index % S;
             const y = (index - x) / S;
             let found = 0;
+            let top = -1;
+            let piece = -1;
             for (let dy = -1; dy <= 1 && !found; dy += 1) {
               for (let dx = -1; dx <= 1 && !found; dx += 1) {
                 const nx = x + dx;
                 const ny = y + dy;
                 if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
-                const near = role[ny * S + nx];
-                if (near === 1 || near === 2) found = near;
+                const next = ny * S + nx;
+                const nearRole = role[next];
+                if (nearRole !== 1 && nearRole !== 2) continue;
+                if (soft || loose[index]) {
+                  if (y < pieceTop[next] - 1) continue;
+                } else if (nearRole === 1) {
+                  // A drop's top is tucked under the cloud: only its lower outline moves with it.
+                  if (tucked[pieceId[next]] ? (!inky[index] || y < pieceTop[next] + 3) : y < pieceTop[next] - 2) continue;
+                } else if (y < pieceTop[next] - 1) continue;
+                found = nearRole;
+                top = pieceTop[next];
+                piece = pieceId[next];
               }
             }
-            if (found) grown.push([index, found]);
+            if (!found) continue;
+            if (!soft && !loose[index] && lightBodyBeside(x, y)) continue;
+            grown.push([index, found, top, piece]);
           }
-          grown.forEach(([index, value]) => { role[index] = value; });
+          grown.forEach(([index, value, top, id]) => {
+            role[index] = value;
+            pieceTop[index] = top;
+            pieceId[index] = id;
+          });
+        }
+
+        // A flake drawn across the lightning hides where the bolt leaves the cloud: it stays where it is.
+        if (boltPixels.length) {
+          const touching = new Map();
+          boltPixels.forEach((index) => {
+            const x = index % S;
+            const y = (index - x) / S;
+            for (let dy = -1; dy <= 1; dy += 1) {
+              for (let dx = -1; dx <= 1; dx += 1) {
+                const nx = x + dx;
+                const ny = y + dy;
+                if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+                const next = ny * S + nx;
+                if (role[next] === 2) touching.set(pieceId[next], (touching.get(pieceId[next]) || 0) + 1);
+              }
+            }
+          });
+          for (let index = 0; index < N; index += 1) {
+            if (role[index] === 2 && (touching.get(pieceId[index]) || 0) >= 4) { role[index] = 0; pieceId[index] = -1; }
+          }
+        }
+
+        // 5b. Whatever is still left around a drop or flake (the far side of its shadow, a pale edge,
+        //     a dark fleck inside it) goes with it too, as long as it is not part of the cloud:
+        //     the cloud keeps its outline and the soft shadow right under it.
+        if (rainRegions.length || flakeCount) {
+          const big = new Uint8Array(N);
+          const lightLeft = new Uint8Array(N);
+          for (let index = 0; index < N; index += 1) if (solid[index] && role[index] === 0) lightLeft[index] = 1;
+          labelRegions(lightLeft).regions.forEach((region) => {
+            if (region.area >= 60) region.pixels.forEach((index) => { big[index] = 1; });
+          });
+          // Thin streaks hanging off a big shape (a drop's white glint touching the cloud) are not part of it.
+          const shrinkOrGrow = (mask, grow) => {
+            const out = new Uint8Array(N);
+            for (let index = 0; index < N; index += 1) {
+              const x = index % S;
+              const y = (index - x) / S;
+              let all = 1;
+              let any = 0;
+              for (let dy = -1; dy <= 1; dy += 1) {
+                for (let dx = -1; dx <= 1; dx += 1) {
+                  const nx = x + dx;
+                  const ny = y + dy;
+                  const on = nx >= 0 && ny >= 0 && nx < S && ny < S && mask[ny * S + nx];
+                  if (on) any = 1; else all = 0;
+                }
+              }
+              out[index] = grow ? any : all;
+            }
+            return out;
+          };
+          const opened = shrinkOrGrow(shrinkOrGrow(shrinkOrGrow(shrinkOrGrow(big, false), false), true), true);
+          for (let index = 0; index < N; index += 1) big[index] = big[index] && opened[index] ? 1 : 0;
+          // Distance (up to 5) from the big light shapes.
+          const reach = new Uint8Array(N).fill(9);
+          let frontier = [];
+          for (let index = 0; index < N; index += 1) if (big[index]) { reach[index] = 0; frontier.push(index); }
+          for (let step = 1; step <= 5; step += 1) {
+            const next = [];
+            frontier.forEach((index) => {
+              const x = index % S;
+              const y = (index - x) / S;
+              for (let dy = -1; dy <= 1; dy += 1) {
+                for (let dx = -1; dx <= 1; dx += 1) {
+                  const nx = x + dx;
+                  const ny = y + dy;
+                  if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+                  const at = ny * S + nx;
+                  if (reach[at] > step) { reach[at] = step; next.push(at); }
+                }
+              }
+            });
+            frontier = next;
+          }
+          const stays = (index) => (solid[index] ? reach[index] <= 2 : reach[index] <= 4) || (warm[index] && !dark[index]);
+          for (let pass = 0; pass < 6; pass += 1) {
+            const grown = [];
+            for (let index = 0; index < N; index += 1) {
+              if (!opaque[index] || role[index] !== 0) continue;
+              if (!solid[index] && !shadowy(index)) continue;
+              const kept = stays(index);
+              // An outline drawn where a flake lies over the cloud or the moon is the flake's, though it sits on them.
+              if (kept && !(inky[index] && pass < 2)) continue;
+              const x = index % S;
+              const y = (index - x) / S;
+              let from = -1;
+              let open = false;
+              for (let dy = -1; dy <= 1; dy += 1) {
+                for (let dx = -1; dx <= 1; dx += 1) {
+                  const nx = x + dx;
+                  const ny = y + dy;
+                  if (nx < 0 || ny < 0 || nx >= S || ny >= S) { open = true; continue; }
+                  const next = ny * S + nx;
+                  if (!solid[next]) open = true;
+                  if (from < 0 && (role[next] === 1 || role[next] === 2)) from = next;
+                }
+              }
+              if (from < 0 || (kept && open)) continue;
+              const box = boxes[pieceId[from]];
+              const slack = kept ? 1 : 4;
+              if (!box || x < box[0] - slack || y < box[1] - Math.min(slack, 3) || x > box[2] + slack + (kept ? 0 : 2) || y > box[3] + slack + (kept ? 0 : 2)) continue;
+              grown.push([index, from]);
+            }
+            if (!grown.length) break;
+            grown.forEach(([index, from]) => {
+              role[index] = role[from];
+              pieceTop[index] = pieceTop[from];
+              pieceId[index] = pieceId[from];
+            });
+          }
+          // Stray dark flecks that belong to nothing are dropped.
+          const stray = new Uint8Array(N);
+          for (let index = 0; index < N; index += 1) {
+            if (opaque[index] && role[index] === 0 && !stays(index) && (dark[index] || !solid[index])) stray[index] = 1;
+          }
+          labelRegions(stray).regions.forEach((region) => {
+            if (region.area <= 14 && region.cy > S * 0.45) region.pixels.forEach((index) => { role[index] = 5; });
+          });
         }
 
         // 6. The dark outline around the sun belongs to the sun.
         let sunInfo = null;
+        let sunShade = null; // the shadow the cloud casts on the sun: stays with the cloud, darkens only the sun
         if (sun) {
           const outline = [];
           for (let index = 0; index < N; index += 1) {
@@ -3679,81 +4314,215 @@
                 const ny = y + dy;
                 if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
                 const next = ny * S + nx;
-                if (role[next] === 0 && opaque[next] && (dark[next] || !solid[next])) outline.push(next);
+                if (role[next] !== 0 || !opaque[next]) continue;
+                if (!solid[next] || (dark[next] && !lightBodyBeside(nx, ny))) outline.push(next);
               }
             }
           }
           outline.forEach((index) => { role[index] = 4; });
+          // A second ring of outline, where it is clearly the sun's and not a cloud's.
+          for (let pass = 0; pass < 2; pass += 1) {
+            const more = [];
+            for (let index = 0; index < N; index += 1) {
+              if (role[index] !== 0 || !solid[index] || !dark[index]) continue;
+              const x = index % S;
+              const y = (index - x) / S;
+              let touches = false;
+              let cloudy = false;
+              for (let dy = -1; dy <= 1; dy += 1) {
+                for (let dx = -1; dx <= 1; dx += 1) {
+                  const nx = x + dx;
+                  const ny = y + dy;
+                  if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+                  const next = ny * S + nx;
+                  if (role[next] === 4) touches = true;
+                  else if (role[next] === 0 && solid[next] && !dark[next]) cloudy = true;
+                }
+              }
+              if (touches && !cloudy) more.push(index);
+            }
+            more.forEach((index) => { role[index] = 4; });
+          }
           let brightOther = 0;
           for (let index = 0; index < N; index += 1) {
             if (solid[index] && role[index] === 0 && !dark[index]) brightOther += 1;
           }
-          sunInfo = { ...sunCircle, free: hints.plainSun && brightOther < 90 };
+          const alone = brightOther < 90;
+          // Lettering painted on the sun ("HOT") is sun-coloured and cannot be told apart, so those suns stay put.
+          const rebuilt = hints.hot ? null : rebuildSun(source, role, solid, notes);
+          if (rebuilt) {
+            // Bits of ray so deep in the cloud's shadow that they read as black are shadow too, not cloud.
+            const specks = new Uint8Array(N);
+            for (let index = 0; index < N; index += 1) {
+              if (role[index] !== 0 || !solid[index]) continue;
+              const o = index * 4;
+              // Sun-coloured but dimmed: a ray seen through the cloud's shadow.
+              const sunny = source[o] > source[o + 2] + 28 && source[o + 1] > source[o + 2] + 12;
+              if (!sunny && (!dark[index] || rebuilt.data[o + 3] < 200)) continue;
+              const x = index % S;
+              const y = (index - x) / S;
+              if (Math.hypot(x + 0.5 - rebuilt.cx, y + 0.5 - rebuilt.cy) > rebuilt.radius + 1) continue;
+              if (sunny || !lightBodyBeside(x, y)) specks[index] = sunny ? 2 : 1;
+            }
+            labelRegions(specks).regions.forEach((region) => {
+              const sunnyShare = region.pixels.reduce((total, index) => total + (specks[index] === 2 ? 1 : 0), 0) / region.area;
+              if (region.area > (sunnyShare > 0.6 ? 140 : 45)) return;
+              region.pixels.forEach((index) => {
+                const o = index * 4;
+                const under = 0.3 * rebuilt.data[o] + 0.59 * rebuilt.data[o + 1] + 0.11 * rebuilt.data[o + 2];
+                const strength = rebuilt.data[o + 3] < 200 ? 0.35 : 1 - luminance(source, o) / Math.max(1, under);
+                rebuilt.shadows.push([index, Math.max(0.3, Math.min(0.92, strength))]);
+                role[index] = 5;
+              });
+            });
+            if (rebuilt.shadows.length) {
+              const shade = new Uint8ClampedArray(N * 4);
+              rebuilt.shadows.forEach(([index, strength]) => { shade[index * 4 + 3] = Math.round(strength * 255); });
+              sunShade = layerFromData(shade);
+            }
+            // The sun's own soft shadow would stay behind as marks around the turning rays: drop it.
+            // (The glow drawn behind the sun takes its place.) A cloud's soft edge is left alone.
+            for (let index = 0; index < N; index += 1) {
+              if (role[index] !== 0 || !opaque[index] || solid[index]) continue;
+              const x = index % S;
+              const y = (index - x) / S;
+              if (Math.hypot(x + 0.5 - rebuilt.cx, y + 0.5 - rebuilt.cy) > rebuilt.radius + 6) continue;
+              let bySun = false;
+              let byCloud = false;
+              for (let dy = -4; dy <= 4 && !byCloud; dy += 1) {
+                for (let dx = -4; dx <= 4; dx += 1) {
+                  const nx = x + dx;
+                  const ny = y + dy;
+                  if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+                  const next = ny * S + nx;
+                  if (role[next] === 4) bySun = true;
+                  else if (solid[next] && role[next] === 0 && Math.abs(dx) <= 2 && Math.abs(dy) <= 2) { byCloud = true; break; }
+                }
+              }
+              if (bySun && !byCloud) role[index] = 5;
+            }
+            sunInfo = { layer: rebuilt.layer, shade: sunShade, cx: rebuilt.cx, cy: rebuilt.cy, radius: rebuilt.radius, turns: true, alone };
+          } else {
+            const sunPixels = [];
+            for (let index = 0; index < N; index += 1) if (role[index] === 4) sunPixels.push(index);
+            sunInfo = { layer: layerFromData(copyPixels(source, sunPixels)), ...sunCircle, turns: alone && hints.plainSun, alone };
+          }
         }
 
-        const bodyPixels = [];
-        const rainPixels = [];
-        const sunPixels = [];
-        const snowPixels = [];
+        const bodyData = new Uint8ClampedArray(N * 4);
         for (let index = 0; index < N; index += 1) {
           if (!opaque[index]) continue;
           // Bolts stay painted in the body so the cloud never shows a hole; the flash is drawn over them.
-          if (role[index] === 0 || role[index] === 3) bodyPixels.push(index);
-          else if (role[index] === 1) rainPixels.push(index);
-          else if (role[index] === 2) snowPixels.push(index);
-          else if (role[index] === 4) sunPixels.push(index);
+          if (role[index] !== 0 && role[index] !== 3) continue;
+          const o = index * 4;
+          bodyData[o] = source[o];
+          bodyData[o + 1] = source[o + 1];
+          bodyData[o + 2] = source[o + 2];
+          bodyData[o + 3] = source[o + 3];
         }
 
-        // Two snow layers so neighbouring flakes drift a little differently.
-        const snowA = [];
-        const snowB = [];
-        if (snowPixels.length) {
-          const snowMask = new Uint8Array(N);
-          snowPixels.forEach((index) => { snowMask[index] = 1; });
-          labelRegions(snowMask).regions
-            .sort((a, b) => a.cx - b.cx)
-            .forEach((region, order) => (order % 2 ? snowB : snowA).push(...region.pixels));
+        // Where a drop or flake was drawn over the cloud or the moon, paint in what it was hiding,
+        // so nothing gapes when it moves away.
+        const fixedAt = (index) => solid[index] && (role[index] === 0 || role[index] === 3 || (role[index] === 4 && !(sunInfo && sunInfo.turns)));
+        const look = (x, y, dx, dy) => {
+          for (let step = 1; step <= 16; step += 1) {
+            const nx = x + dx * step;
+            const ny = y + dy * step;
+            if (nx < 0 || ny < 0 || nx >= S || ny >= S) return null;
+            const next = ny * S + nx;
+            if (fixedAt(next)) return [next, step];
+            if (role[next] !== 1 && role[next] !== 2) return null;
+          }
+          return null;
+        };
+        const patched = [];
+        for (let index = 0; index < N; index += 1) {
+          if (role[index] !== 1 && role[index] !== 2) continue;
+          const x = index % S;
+          const y = (index - x) / S;
+          const left = look(x, y, -1, 0);
+          const right = look(x, y, 1, 0);
+          const up = look(x, y, 0, -1);
+          const down = look(x, y, 0, 1);
+          // Between two sides of the cloud, or tucked into a corner of it.
+          const corner = up && (left || right) && up[1] + (left ? left[1] : right[1]) <= 8;
+          if (!((left && right) || (up && down) || corner)) continue;
+          let r = 0, g = 0, b = 0, total = 0;
+          [left, right, up, down].forEach((hit) => {
+            if (!hit) return;
+            const o = hit[0] * 4;
+            const weight = 1 / hit[1];
+            r += source[o] * weight; g += source[o + 1] * weight; b += source[o + 2] * weight; total += weight;
+          });
+          const o = index * 4;
+          bodyData[o] = r / total; bodyData[o + 1] = g / total; bodyData[o + 2] = b / total; bodyData[o + 3] = 255;
+          patched.push(index);
+        }
+        for (let pass = 0; pass < 3 && patched.length; pass += 1) {
+          const next = patched.map((index) => {
+            const x = index % S;
+            const y = (index - x) / S;
+            let r = 0, g = 0, b = 0, count = 0;
+            for (let dy = -1; dy <= 1; dy += 1) {
+              for (let dx = -1; dx <= 1; dx += 1) {
+                const nx = x + dx;
+                const ny = y + dy;
+                if (nx < 0 || ny < 0 || nx >= S || ny >= S) continue;
+                const o = (ny * S + nx) * 4;
+                if (bodyData[o + 3] < 250) continue;
+                r += bodyData[o]; g += bodyData[o + 1]; b += bodyData[o + 2]; count += 1;
+              }
+            }
+            return [r / count, g / count, b / count];
+          });
+          patched.forEach((index, order) => {
+            const o = index * 4;
+            bodyData[o] = next[order][0]; bodyData[o + 1] = next[order][1]; bodyData[o + 2] = next[order][2];
+          });
         }
 
+        const rainSprites = rainRegions.length ? spritesFor(source, role, 1, pieceId) : [];
+        const snowSprites = flakeCount ? spritesFor(source, role, 2, pieceId) : [];
         const slopes = rainRegions.filter((region) => region.area >= 10).map(streakSlope).filter((value) => value !== null);
         const slope = Math.max(-0.9, Math.min(0.9, median(slopes)));
-        const pad = (box, amount) => ({
-          x: Math.max(0, box.minX - amount),
-          y: Math.max(0, box.minY - amount),
-          w: Math.min(S, box.maxX + amount + 1) - Math.max(0, box.minX - amount),
-          h: Math.min(S, box.maxY + amount + 1) - Math.max(0, box.minY - amount)
-        });
-
-        const snowBand = (box, top) => {
-          const y = Math.min(box.y, Math.max(0, top));
-          const bottom = Math.min(S, box.y + box.h + 3);
-          return { x: box.x, y, w: box.w, h: bottom - y };
-        };
+        const topOf = (sprites) => sprites.reduce((value, sprite) => Math.min(value, sprite.y), S);
+        const bottomOf = (sprites) => sprites.reduce((value, sprite) => Math.max(value, sprite.y + sprite.h), 0);
 
         return {
-          body: layerFrom(source, bodyPixels),
-          rain: rainPixels.length ? { layer: layerFrom(source, rainPixels), box: pad(boundsOf(rainPixels), 1), slope } : null,
-          snow: snowPixels.length ? { layers: [layerFrom(source, snowA), layerFrom(source, snowB)], box: snowBand(pad(boundsOf(snowPixels), 2), snowTop) } : null,
-          bolt: boltPixels.length ? { layer: layerFrom(source, boltPixels) } : null,
-          sun: sunInfo ? { layer: layerFrom(source, sunPixels), ...sunInfo } : null,
-          hasMotion: Boolean(rainPixels.length || snowPixels.length || boltPixels.length || sunInfo),
-          debug: { role, opaque }
+          body: layerFromData(bodyData),
+          rain: rainSprites.length ? { sprites: rainSprites, top: Math.max(0, topOf(rainSprites) - 5), bottom: Math.min(S, bottomOf(rainSprites) + 2), slope } : null,
+          snow: snowSprites.length ? { sprites: snowSprites, top: Math.max(0, Math.min(snowTop, topOf(snowSprites))), bottom: Math.min(S, bottomOf(snowSprites) + 3) } : null,
+          bolt: boltPixels.length ? { layer: layerFromData(copyPixels(source, boltPixels)) } : null,
+          sun: sunInfo,
+          debug: { role, opaque, notes }
         };
       }
 
-      // Flash envelope: quiet most of the cycle, then a quick double strike.
-      function boltLevel(seconds, phase) {
-        const cycle = 2.9;
-        const t = ((seconds + phase * cycle) % cycle) / cycle;
-        if (t < 0.62) return 0;
-        const local = (t - 0.62) / 0.38;
-        if (local < 0.09) return 1;
-        if (local < 0.17) return 0.15;
-        if (local < 0.3) return 0.9;
-        if (local < 0.42) return 0.3;
-        if (local < 0.52) return 0.7;
-        return Math.max(0, 0.5 * (1 - (local - 0.52) / 0.48));
+      const fraction = (value) => value - Math.floor(value);
+      const hash = (index, salt) => fraction(Math.sin(index * 12.9898 + salt * 78.233) * 43758.5453);
+
+      // How bright the lightning is right now. Strikes come at uneven intervals, each a quick flicker.
+      function boltLevel(entry, seconds) {
+        if (entry.nextStrike === undefined) entry.nextStrike = seconds + 0.4 + entry.phase * 2.4;
+        if (seconds >= entry.nextStrike) {
+          entry.strikeStart = seconds;
+          entry.strikeKind = Math.random();
+          entry.nextStrike = seconds + 1.9 + Math.random() * 3.6;
+        }
+        if (entry.strikeStart === undefined) return 0;
+        const local = (seconds - entry.strikeStart) / (entry.strikeKind < 0.4 ? 0.55 : 0.8);
+        if (local >= 1) return 0;
+        if (local < 0.07) return 1;
+        if (local < 0.14) return 0.12;
+        if (local < 0.26) return 0.92;
+        if (entry.strikeKind < 0.4) return Math.max(0, 0.6 * (1 - (local - 0.26) / 0.74));
+        if (local < 0.36) return 0.25;
+        if (local < 0.46) return 0.75;
+        return Math.max(0, 0.5 * (1 - (local - 0.46) / 0.54));
       }
+
+      // Pieces fade away before the bottom edge of the picture can cut them off.
+      const edgeFade = (y, height) => Math.max(0, Math.min(1, 1 - (y + height - (S - 1)) / (height * 0.7)));
 
       function draw(entry, seconds) {
         const { canvas, context, analysis, phase, speed } = entry;
@@ -3762,77 +4531,106 @@
         context.clearRect(0, 0, S, S);
         context.globalAlpha = 1;
         context.globalCompositeOperation = "source-over";
-        const t = seconds + phase * 7;
+        const t = seconds + phase * 50;
         const still = reduceMotion.matches;
+        const sun = analysis.sun;
 
-        if (analysis.sun) {
-          const { layer, cx, cy, radius, free } = analysis.sun;
+        // Clouds float a little. A sun that could not be completed stays put, so the cloud must too.
+        const floats = !still && (!sun || sun.turns);
+        const driftX = floats && !(sun && sun.alone) ? Math.sin(t * 0.5) * 1.15 : 0;
+        const driftY = floats && !(sun && sun.alone) ? Math.sin(t * 1.1) * 0.7 : 0;
+
+        if (sun) {
+          const { layer, shade, cx, cy, radius, turns } = sun;
           const breathe = still ? 0 : (Math.sin(t * 1.5) + 1) / 2;
+          context.save();
+          context.translate(cx, cy);
+          if (!still) {
+            if (turns) context.rotate(t * 0.15);
+            const grow = turns ? 1 + breathe * 0.022 : 1.012 + breathe * 0.03;
+            context.scale(grow, grow);
+          }
+          context.drawImage(layer, -cx, -cy);
+          context.restore();
+          if (shade) {
+            // The cloud's shadow falls only on the sun, wherever the sun now is.
+            context.globalCompositeOperation = "source-atop";
+            context.drawImage(shade, driftX, driftY);
+          }
           // Soft glow behind the sun.
+          context.globalCompositeOperation = "destination-over";
           const glow = context.createRadialGradient(cx, cy, radius * 0.5, cx, cy, radius * 1.32);
           glow.addColorStop(0, `rgba(255, 226, 92, ${0.2 + breathe * 0.22})`);
           glow.addColorStop(1, "rgba(255, 226, 92, 0)");
           context.fillStyle = glow;
           context.fillRect(cx - radius * 1.4, cy - radius * 1.4, radius * 2.8, radius * 2.8);
-          context.save();
-          context.translate(cx, cy);
-          if (!still) {
-            if (free) context.rotate(t * 0.16);
-            const grow = free ? 1 + breathe * 0.025 : 1.012 + breathe * 0.03;
-            context.scale(grow, grow);
-          }
-          context.drawImage(layer, -cx, -cy);
-          context.restore();
+          context.globalCompositeOperation = "source-over";
         }
 
+        // Cloud, moon and lettering; drops and flakes fall in front of them, as they are painted.
+        context.drawImage(analysis.body, driftX, driftY);
+
         if (analysis.rain) {
-          const { layer, box, slope } = analysis.rain;
-          const period = Math.max(8, box.h);
-          const fall = still ? 0 : (t * 34 * speed) % period;
-          context.save();
-          context.beginPath();
-          context.rect(box.x, box.y, box.w, box.h);
-          context.clip();
-          context.drawImage(layer, slope * fall, fall);
-          context.drawImage(layer, slope * (fall - period), fall - period);
-          context.restore();
+          const { sprites, top, bottom, slope } = analysis.rain;
+          for (let index = 0; index < sprites.length; index += 1) {
+            const sprite = sprites[index];
+            const depth = index % 3; // three depths: the far drops are a little slower and fainter
+            const span = bottom - top + sprite.h;
+            const home = (sprite.y - (top - sprite.h)) / span;
+            const rate = 34 * speed * (depth === 1 ? 0.82 : depth === 2 ? 1.17 : 1);
+            const travel = still ? home : fraction(home + (t * rate) / span);
+            const y = top - sprite.h + travel * span;
+            const x = sprite.x + slope * (y - sprite.y) + driftX;
+            context.globalAlpha = still ? 1 : Math.min(1, travel / 0.1) * Math.min(1, (1 - travel) / 0.14) * (depth === 1 ? 0.88 : 1) * edgeFade(y, sprite.h);
+            context.drawImage(sprite.canvas, x, y);
+          }
+          context.globalAlpha = 1;
         }
 
         if (analysis.snow) {
-          const { layers, box } = analysis.snow;
-          const period = Math.max(10, box.h);
-          context.save();
-          context.beginPath();
-          context.rect(box.x, box.y, box.w, box.h);
-          context.clip();
-          layers.forEach((layer, order) => {
-            const rate = (order ? 9.5 : 7) * speed;
-            const fall = still ? 0 : (t * rate + order * period * 0.37) % period;
-            const sway = still ? 0 : Math.sin(t * (order ? 1.3 : 1.7) + order * 2.1) * 2.2;
-            context.drawImage(layer, sway, fall);
-            context.drawImage(layer, sway, fall - period);
-          });
-          context.restore();
-        }
-
-        const bob = still || analysis.sun ? 0 : Math.sin(t * 1.15) * 0.7;
-        context.drawImage(analysis.body, 0, bob);
-
-        if (analysis.bolt && !still) {
-          const level = boltLevel(seconds, phase);
-          if (level > 0.01) {
+          const { sprites, top, bottom } = analysis.snow;
+          for (let index = 0; index < sprites.length; index += 1) {
+            const sprite = sprites[index];
+            const a = hash(index, 1);
+            const b = hash(index, 2);
+            const c = hash(index, 3);
+            const span = bottom - top + sprite.h;
+            const home = (sprite.y - (top - sprite.h)) / span;
+            const travel = still ? home : fraction(home + (t * (6.5 + a * 4.5) * speed) / span);
+            const y = top - sprite.h + travel * span;
+            const sway = still ? 0 : Math.sin(t * (0.9 + b * 0.9) + c * 6.283) * (1.3 + b * 1.7);
+            const turn = still || !sprite.spins ? 0 : Math.sin(t * (0.7 + a * 0.8) + c * 6.283) * 0.45;
+            context.globalAlpha = still ? 1 : Math.min(1, travel / 0.1) * Math.min(1, (1 - travel) / 0.22) * edgeFade(y, sprite.h);
             context.save();
-            context.globalCompositeOperation = "lighter";
-            context.globalAlpha = Math.min(1, level * 0.16);
-            context.drawImage(analysis.body, 0, bob);
-            context.globalAlpha = Math.min(1, level);
-            context.shadowColor = "rgba(255, 244, 150, 0.95)";
-            context.shadowBlur = 9;
-            context.drawImage(analysis.bolt.layer, 0, bob);
-            context.drawImage(analysis.bolt.layer, 0, bob);
+            context.translate(sprite.x + sprite.w / 2 + sway, y + sprite.h / 2);
+            if (turn) context.rotate(turn);
+            context.drawImage(sprite.canvas, -sprite.w / 2, -sprite.h / 2);
             context.restore();
           }
-          entry.wrap.style.setProperty("--fx-flash", level.toFixed(2));
+          context.globalAlpha = 1;
+        }
+
+        if (analysis.bolt && !still) {
+          const level = boltLevel(entry, seconds);
+          if (level > 0.01) {
+            context.save();
+            // The strike lights everything in the icon, then the bolt itself burns white-hot.
+            context.globalCompositeOperation = "source-atop";
+            context.globalAlpha = Math.min(1, level * 0.2);
+            context.fillStyle = "#fffbe2";
+            context.fillRect(0, 0, S, S);
+            context.globalCompositeOperation = "lighter";
+            context.globalAlpha = Math.min(1, level);
+            context.shadowColor = "rgba(255, 244, 150, 0.95)";
+            context.shadowBlur = 9 * scale;
+            context.drawImage(analysis.bolt.layer, driftX, driftY);
+            context.drawImage(analysis.bolt.layer, driftX, driftY);
+            context.restore();
+          }
+          if (level !== entry.lastFlash) {
+            entry.wrap.style.setProperty("--fx-flash", level.toFixed(2));
+            entry.lastFlash = level;
+          }
         }
       }
 
@@ -3846,7 +4644,6 @@
             return;
           }
           if (!entry.visible) return;
-          if (!entry.analysis.hasMotion && entry.drawn) return;
           if (reduceMotion.matches && entry.drawn) return;
           draw(entry, seconds);
           entry.drawn = true;
@@ -3899,7 +4696,7 @@
       document.addEventListener("visibilitychange", start);
       if (reduceMotion.addEventListener) reduceMotion.addEventListener("change", () => { live.forEach((entry) => { entry.drawn = false; }); start(); });
 
-      return { scan, analysisFor, size: S };
+      return { scan, analysisFor, size: S, tick: frame };
     })();
 
     /* ---------- NWS alerts ---------- */
