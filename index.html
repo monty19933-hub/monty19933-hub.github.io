@@ -3562,7 +3562,8 @@
           frozen: /snow|flurr|sleet|wintry|blizzard|hail|pellet|mix|thundersnow/.test(name),
           plainSun: /^(sunny|mostly sunny|fair \(day\)|mainly sunny)\.png$/.test(name),
           hot: /\bhot\b/.test(name),
-          lettered: /\b(hot|freezing|frigid|icy|wind|windy)\b/.test(name)
+          lettered: /\b(hot|freezing|frigid|icy|wind|windy)\b/.test(name),
+          night: /\(night\)/.test(name)
         };
       }
 
@@ -4004,8 +4005,14 @@
           const floor = main ? Math.min(S * 0.56, main.cy + (main.maxY - main.cy) * 0.35) : S * 0.5;
           // Flakes fall from just inside the cloud base, so they appear from behind it.
           snowTop = main ? Math.round(main.cy + (main.maxY - main.cy) * 0.45) : Math.round(S * 0.5);
+          // At night the flakes are painted over the moon: its cream colour is what tells the two apart.
+          const moonlit = (index) => {
+            if (!hints.night) return false;
+            const o = index * 4;
+            return source[o] - source[o + 2] >= 10 && source[o + 1] - source[o + 2] >= 4 && source[o] >= 105;
+          };
           const light = new Uint8Array(N);
-          for (let index = 0; index < N; index += 1) if (solid[index] && !dark[index] && role[index] === 0) light[index] = 1;
+          for (let index = 0; index < N; index += 1) if (solid[index] && !dark[index] && role[index] === 0 && !moonlit(index)) light[index] = 1;
           const lightRegions = labelRegions(light);
           const cloud = lightRegions.regions.reduce((found, region) => (!found || region.area > found.area ? region : found), null);
           // Flakes drawn against the cloud edge: everything thin that sticks out of the cloud low down.
@@ -4050,7 +4057,8 @@
             labelRegions(thin).regions.forEach((region) => {
               const width = region.maxX - region.minX + 1;
               const height = region.maxY - region.minY + 1;
-              if (region.area < 60 || region.area > 330 || width < 6 || height < 6 || width > 30 || height > 30 || region.cy < floor) return;
+              if (region.area >= 40) notes.push(`thin? ${region.area}@${Math.round(region.cx)},${Math.round(region.cy)} ${width}x${height} floor=${Math.round(floor)}`);
+              if (region.area < 60 || region.area > 330 || width < 6 || height < 6 || width > 38 || height > 38 || region.cy < floor) return;
               const hug = region.pixels.reduce((total, index) => total + hugsCloud(index), 0) / region.area;
               notes.push(`thin ${region.area}@${Math.round(region.cx)},${Math.round(region.cy)} ${width}x${height} hug=${hug.toFixed(2)}`);
               if (hug > 0.55) return;
@@ -4069,7 +4077,7 @@
                 const index = y * S + x;
                 if (lightRegions.labels[index] === region.id) continue;
                 around += 1;
-                if (solid[index] && role[index] === 0) filled += 1;
+                if (solid[index] && role[index] === 0 && !moonlit(index)) filled += 1;
               }
             }
             if (region.area >= 5) notes.push(`light ${region.area}@${Math.round(region.cx)},${Math.round(region.cy)} fill=${(filled / around).toFixed(2)}`);
@@ -4535,10 +4543,21 @@
         const topOf = (sprites) => sprites.reduce((value, sprite) => Math.min(value, sprite.y), S);
         const bottomOf = (sprites) => sprites.reduce((value, sprite) => Math.max(value, sprite.y + sprite.h), 0);
 
+        const snowLoop = snowSprites.length ? loopOf(snowSprites, bottomOf(snowSprites) - topOf(snowSprites) + 9, true) : 0;
+        if (snowSprites.length >= 2) {
+          const big = snowSprites.filter((sprite) => sprite.area >= 8);
+          const tops = big.map((sprite) => sprite.y);
+          const level = Math.max(...tops) - Math.min(...tops) < snowLoop * 0.3;
+          const stacked = big.some((upper) => big.some((lower) => upper !== lower
+            && Math.min(upper.x + upper.w, lower.x + lower.w) - Math.max(upper.x, lower.x) >= Math.min(upper.w, lower.w) * 0.3));
+          // Flakes painted side by side would all leave together: every other one runs half a turn behind.
+          if (level && !stacked) big.forEach((sprite, order) => { if (order % 2 === 1) sprite.shift = snowLoop / 2; });
+        }
+
         return {
           body: layerFromData(bodyData),
           rain: rainSprites.length ? { sprites: rainSprites, top: Math.max(0, topOf(rainSprites) - 4), bottom: Math.min(S, bottomOf(rainSprites) + 4), slope, loop: loopOf(rainSprites, bottomOf(rainSprites) - topOf(rainSprites) + 8) } : null,
-          snow: snowSprites.length ? { sprites: snowSprites, top: Math.max(0, topOf(snowSprites) - 4), bottom: Math.min(S, bottomOf(snowSprites) + 5), loop: loopOf(snowSprites, bottomOf(snowSprites) - topOf(snowSprites) + 9, true) } : null,
+          snow: snowSprites.length ? { sprites: snowSprites, top: Math.max(0, topOf(snowSprites) - 4), bottom: Math.min(S, bottomOf(snowSprites) + 5), loop: snowLoop } : null,
           bolt: boltPixels.length ? { layer: layerFromData(copyPixels(source, boltPixels)) } : null,
           sun: sunInfo,
           debug: { role, opaque, notes }
@@ -4671,7 +4690,7 @@
         if (analysis.snow) {
           // The flakes drift down together; each one sways and rocks a little in its own time.
           const { sprites, top, bottom, loop } = analysis.snow;
-          const fall = still ? 0 : (t * 11.5 * speed) % loop;
+          const fall = still ? 0 : (t * 11.5 * entry.snowSpeed) % loop;
           const reach = still ? 0 : Math.ceil((bottom - top) / loop);
           const common = still ? 0 : Math.sin(t * 1.25) * 2.3;
           // A flake appears and melts away whole; it is never cut in half at the edge of the band.
@@ -4684,10 +4703,12 @@
               const sway = still ? 0 : common + Math.sin(t * (0.7 + b * 0.5) + c * 6.283) * 0.9;
               const turn = still || !sprite.spins ? 0 : Math.sin(t * (0.9 + b * 0.5) + c * 6.283) * 0.3;
               const x = sprite.x + sprite.w / 2 + sway + driftX;
-              for (let copy = -reach; copy <= reach; copy += 1) {
-                const y = sprite.y + sprite.h / 2 + fall + copy * loop;
+              const moved = still ? 0 : (fall + (sprite.shift || 0)) % loop;
+              for (let copy = -reach - 1; copy <= reach; copy += 1) {
+                const y = sprite.y + half + moved + copy * loop;
                 if (!still) {
-                  const shown = Math.min(1, (y - top) / (half + 4), (bottom - y) / (half + 5));
+                  // Solid for most of the way down; the fade is short at both ends.
+                  const shown = Math.min(1, (y - half - top + 8) / 12, (bottom + 7 - y - half) / 12);
                   if (shown <= 0.02) continue;
                   pen.globalAlpha = shown * shown * (3 - 2 * shown);
                 }
@@ -4784,8 +4805,15 @@
             image.insertAdjacentElement("afterend", canvas);
             image.dataset.fx = "live";
             wrap.classList.add("fx-live");
-            const heavy = /heavy|strong|severe/.test(wrap.className) ? 1.45 : /chance|flurries/.test(wrap.className) ? 0.75 : 1;
-            const entry = { canvas, context: canvas.getContext("2d"), analysis, wrap, phase: Math.random(), speed: heavy, visible: true, drawn: false };
+            // Light and "chance of" weather falls gently; heavy weather comes down hard.
+            let named = (image.alt || "").toLowerCase();
+            if (!named.trim()) { try { named = decodeURIComponent(url.split("/").pop() || "").toLowerCase(); } catch { named = ""; } }
+            named += " " + wrap.className.toLowerCase();
+            const gentle = /\blight\b|drizzle|flurr|sprinkle|chance|slight|isolated|scattered|\bfew\b/.test(named);
+            const hard = /heavy|strong|severe|blizzard/.test(named);
+            const speed = gentle ? (hard ? 0.85 : 0.55) : hard ? 1.45 : 1;
+            const snowSpeed = gentle ? (hard ? 0.95 : 0.8) : hard ? 1.3 : 1;
+            const entry = { canvas, context: canvas.getContext("2d"), analysis, wrap, phase: Math.random(), speed, snowSpeed, visible: true, drawn: false };
             live.add(entry);
             if (observer) observer.observe(canvas);
             start();
