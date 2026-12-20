@@ -3377,8 +3377,8 @@
        every frame on a canvas: each drop falls on its own track out of
        the cloud, each flake drifts and tumbles, bolts strike at uneven
        intervals, clouds float, and the sun turns behind its cloud.
-       No artwork is replaced or redrawn by hand. The part of a sun that
-       a cloud hides is filled in from the sun's own visible pixels.
+       Storms use whole drops from the icon and trace new branches between
+       the original bolt's endpoints. Hidden sun rays use visible sun pixels.
        If the browser will not let the page read the pixels (for example
        when opened straight from disk), the plain icon stays in place.
        ------------------------------------------------------------------ */
@@ -3951,6 +3951,7 @@
 
         // 2. Lightning: long yellow shapes below the cloud, not short rays of a partly hidden sun.
         const boltPixels = [];
+        const boltRoots = [];
         let boltTop = S, boltBottom = 0;
         labelRegions(unassigned(warm)).regions.forEach((region) => {
           const yellowShare = count(region, yellow) / region.area;
@@ -3959,6 +3960,10 @@
           if (bolt) {
             assign(region, 3);
             boltPixels.push(...region.pixels);
+            const root = region.pixels.filter(i => i < (region.minY + 2) * S);
+            const tip = region.pixels.filter(i => i >= (region.maxY - 1) * S);
+            const centerX = pixels => pixels.reduce((sum, i) => sum + i % S + 0.5, 0) / pixels.length;
+            boltRoots.push({ x: centerX(root), y: region.minY, endX: centerX(tip), endY: region.maxY + 1 });
             boltTop = Math.min(boltTop, region.minY);
             boltBottom = Math.max(boltBottom, region.maxY + 1);
           } else if (insideSun(region)) {
@@ -4432,8 +4437,7 @@
           }
         }
 
-        // Clear the baked-in lightning shadow, including bits caught on passing drops.
-        // Keep the cloud rim, moon, and light precipitation pixels intact.
+        // Clear the baked-in lightning shadow below the cloud rim.
         const rimBottom = boltTop + 2;
         for (const index of boltPixels) {
           const x = index % S;
@@ -4441,12 +4445,9 @@
           for (let ny = Math.max(rimBottom, y - 2); ny <= Math.min(S - 1, y + 5); ny += 1) {
             for (let nx = Math.max(0, x - 2); nx <= Math.min(S - 1, x + 6); nx += 1) {
               const at = ny * S + nx;
-              if (!opaque[at] || role[at] > 1) continue;
+              if (!opaque[at] || role[at] !== 0) continue;
               const o = at * 4;
-              if (!dark[at] && !shadowy(at) && source[o] <= source[o + 2] + 35) continue;
-              // Preserve the drop bounds used for spacing and loop timing.
-              if (role[at] === 1) source[o + 3] = 0;
-              else role[at] = 5;
+              if (dark[at] || shadowy(at) || source[o] > source[o + 2] + 35) role[at] = 5;
             }
           }
         }
@@ -4522,7 +4523,20 @@
           });
         }
 
-        let rainSprites = rainRegions.length ? spritesFor(source, role, 1, pieceId) : [];
+        const slopes = rainRegions.filter((region) => region.area >= 10).map(streakSlope).filter((value) => value !== null);
+        const slope = Math.max(-0.9, Math.min(0.9, median(slopes)));
+        const stormRain = boltPixels.length && rainRegions.length
+          ? rebuildStormRain(source, rainRegions, slope, boltTop, boltBottom) : null;
+        if (stormRain) {
+          // Fade leftover outlines of the painted drops, but keep the warmer moon and sun.
+          for (let i = rimBottom * S; i < N; i++) {
+            const o = i * 4;
+            if (bodyData[o] - bodyData[o + 2] < 12) {
+              bodyData[o + 3] *= Math.max(0, 1 - (Math.floor(i / S) - rimBottom + 1) / 4);
+            }
+          }
+        }
+        let rainSprites = !stormRain && rainRegions.length ? spritesFor(source, role, 1, pieceId) : [];
         const snowSprites = flakeCount ? spritesFor(source, role, 2, pieceId) : [];
         if (rainSprites.length >= 4 && snowSprites.length) {
           // Where a flake was painted over a drop only a sliver of the drop is left; it would fall as a stray speck.
@@ -4530,8 +4544,6 @@
           const whole = rainSprites.filter((sprite) => sprite.area >= usual * 0.38);
           if (whole.length >= rainSprites.length * 0.5) rainSprites = whole;
         }
-        const slopes = rainRegions.filter((region) => region.area >= 10).map(streakSlope).filter((value) => value !== null);
-        const slope = Math.max(-0.9, Math.min(0.9, median(slopes)));
         // How far the pattern must travel before it repeats: the rows keep their spacing, so the
         // shower looks equally full at every moment instead of sliding out and starting over.
         const loopOf = (sprites, height, apart = false) => {
@@ -4577,9 +4589,9 @@
 
         return {
           body: layerFromData(bodyData),
-          rain: rainSprites.length ? { sprites: rainSprites, top: Math.max(0, topOf(rainSprites) - 4), bottom: Math.min(S, bottomOf(rainSprites) + 4), slope, loop: loopOf(rainSprites, bottomOf(rainSprites) - topOf(rainSprites) + 8) } : null,
+          rain: stormRain || (rainSprites.length ? { sprites: rainSprites, top: Math.max(0, topOf(rainSprites) - 4), bottom: Math.min(S, bottomOf(rainSprites) + 4), slope, loop: loopOf(rainSprites, bottomOf(rainSprites) - topOf(rainSprites) + 8) } : null),
           snow: snowSprites.length ? { sprites: snowSprites, top: Math.max(0, topOf(snowSprites) - 4), bottom: Math.min(S, bottomOf(snowSprites) + 5), loop: snowLoop } : null,
-          bolt: boltPixels.length ? { layer: layerFromData(copyPixels(source, boltPixels)), top: boltTop, height: boltBottom - boltTop } : null,
+          bolt: boltPixels.length ? { layer: layerFromData(copyPixels(source, boltPixels)), roots: boltRoots, top: boltTop } : null,
           sun: sunInfo,
           debug: { role, opaque, notes }
         };
@@ -4588,35 +4600,117 @@
       const fraction = (value) => value - Math.floor(value);
       const hash = (index, salt) => fraction(Math.sin(index * 12.9898 + salt * 78.233) * 43758.5453);
 
-      // Reveal the original branches from the cloud down, then retract tip first.
+      // A bolt hides parts of the rain in the PNG. Trace the visible blue streaks back
+      // to their lanes at the cloud base, then send a whole drop down each lane.
+      function rebuildStormRain(source, regions, slope, top, bottom) {
+        const drop = regions.reduce((a, b) => a.area > b.area ? a : b);
+        const height = drop.maxY - drop.minY + 1;
+        if (height < 6) return null;
+        const lanes = [];
+        const starts = regions.map(r => r.cx - slope * (r.cy - top)).sort((a, b) => a - b);
+        for (const x of starts) {
+          if (!lanes.length || x - lanes[lanes.length - 1] > 5) lanes.push(x);
+        }
+        const w = drop.maxX - drop.minX + 5;
+        const h = height + 4;
+        const canvas = makeCanvas(w, h);
+        const pen = canvas.getContext("2d");
+        pen.shadowColor = "rgba(5, 18, 35, 0.8)";
+        pen.shadowBlur = 1.5;
+        pen.shadowOffsetX = 1;
+        pen.shadowOffsetY = 1;
+        pen.drawImage(layerFromData(copyPixels(source, drop.pixels)), 2 - drop.minX, 2 - drop.minY);
+        const loop = height + 9;
+        const sprites = lanes.map((start, i) => {
+          const offset = h / 2 + fraction(i * 0.382) * loop;
+          return { canvas, w, h, x: start + slope * offset - w / 2, y: top + offset - h / 2 };
+        });
+        return { sprites, top: top - 2, bottom: Math.min(S, bottom + 1), slope, loop };
+      }
+
+      // Keep the channel fixed for one flash. Each new strike follows the original
+      // bolt's direction, with a smaller fork that starts partway down the trunk.
+      function lightningPaths(roots) {
+        const paths = [];
+        const jitter = amount => (Math.random() * 2 - 1) * amount;
+        roots.forEach(({ x, y, endX, endY }, i) => {
+          const dx = endX - x + jitter(5);
+          const dy = endY - y;
+          const points = [[x, y - 1]];
+          for (let step = 1; step < 8; step++) {
+            const t = step / 8;
+            points.push([x + dx * t + jitter(3.6), y + dy * t + jitter(1.4)]);
+          }
+          points.push([x + dx, endY]);
+          const start = i * 0.016;
+          paths.push({ points, start, width: 1, duration: 0.085, end: 0.4 });
+          const branch = Math.random() < 0.5 ? 2 : 3;
+          const [bx, by] = points[branch];
+          const side = roots.length > 1 ? Math.sign(dx) : -Math.sign(dx);
+          const fork = [[bx, by], [bx + side * (4 + jitter(2)), by + 4], [bx + side * 3, by + 7],
+            [bx + side * (10 + jitter(3)), by + dy * 0.42]];
+          paths.push({ points: fork, start: start + branch / 8 * 0.085, width: 0.55, duration: 0.055, end: 0.32 });
+        });
+        return paths;
+      }
+
       function drawStrike(entry, seconds, x, y, scale, still) {
         const { context, analysis: { bolt } } = entry;
+        if (still) {
+          context.drawImage(bolt.layer, x, y);
+          entry.wrap.style.removeProperty("--fx-flash");
+          entry.lastFlash = undefined;
+          return;
+        }
         if (entry.nextStrike === undefined) entry.nextStrike = seconds + 0.4 + entry.phase * 2.4;
         if (seconds >= entry.nextStrike) {
           entry.strikeStart = seconds;
+          entry.channels = lightningPaths(bolt.roots);
           entry.nextStrike = seconds + 1.9 + Math.random() * 3.6;
         }
-        const age = seconds - (entry.strikeStart ?? -Infinity);
-        const reach = still ? 1 : Math.max(0, Math.min(1, age / 0.08, (0.52 - age) / 0.2));
-        const level = still ? 0 : reach * Math.exp(-Math.max(0, age - 0.1) * 7);
+        if (!entry.channels) return;
+        const age = seconds - entry.strikeStart;
+        const fade = Math.max(0, Math.min(1, (0.4 - age) / 0.24));
+        const level = Math.min(1, age / 0.09) * Math.exp(-Math.max(0, age - 0.12) * 13) * fade;
         if (level !== entry.lastFlash) {
           entry.wrap.style.setProperty("--fx-flash", level.toFixed(2));
           entry.lastFlash = level;
         }
-        if (!reach) return;
-        const height = Math.ceil(bolt.height * reach);
-        context.save();
-        if (!still) {
-          context.globalCompositeOperation = "source-atop";
-          context.globalAlpha = level * 0.2;
-          context.fillStyle = "#fffbe2";
-          context.fillRect(0, 0, S, S);
-          context.globalCompositeOperation = "source-over";
-          context.globalAlpha = 1;
-          context.shadowColor = "rgba(255, 244, 150, 0.95)";
-          context.shadowBlur = (2 + 7 * level) * scale;
+        if (!fade) {
+          entry.channels = null;
+          return;
         }
-        context.drawImage(bolt.layer, 0, bolt.top, S, height, x, y + bolt.top, S, height);
+        context.save();
+        context.translate(x, y);
+        context.globalCompositeOperation = "source-atop";
+        context.globalAlpha = level * 0.2;
+        context.fillStyle = "#fffbe2";
+        context.fillRect(0, 0, S, bolt.top);
+        context.globalCompositeOperation = "source-over";
+        context.lineJoin = context.lineCap = "round";
+        for (const { points, start, width, duration, end } of entry.channels) {
+          const reach = Math.min(1, (age - start) / duration, (end - age) / 0.13);
+          if (reach <= 0) continue;
+          const tip = reach * (points.length - 1);
+          context.beginPath();
+          context.moveTo(...points[0]);
+          for (let j = 1; j <= Math.ceil(tip); j++) {
+            const [ax, ay] = points[j - 1];
+            const [bx, by] = points[j];
+            const part = Math.min(1, tip - j + 1);
+            context.lineTo(ax + (bx - ax) * part, ay + (by - ay) * part);
+          }
+          context.globalAlpha = fade;
+          context.shadowColor = "#ffe264";
+          context.shadowBlur = (2 + 6 * level) * scale;
+          context.strokeStyle = "#ffcf32";
+          context.lineWidth = width * (1.6 + 2 * level);
+          context.stroke();
+          context.shadowBlur = 0;
+          context.strokeStyle = "#ffffed";
+          context.lineWidth = width * (0.7 + 1.1 * level);
+          context.stroke();
+        }
         context.restore();
       }
 
