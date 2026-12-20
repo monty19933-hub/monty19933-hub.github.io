@@ -3949,15 +3949,18 @@
         const insideSun = (region) => sunCircle
           && Math.hypot(region.cx - sunCircle.cx, region.cy - sunCircle.cy) <= sunCircle.radius * 1.12;
 
-        // 2. Lightning: bright yellow shapes low in the icon (only where the icon has thunder).
+        // 2. Lightning: long yellow shapes below the cloud, not short rays of a partly hidden sun.
         const boltPixels = [];
+        let boltTop = S, boltBottom = 0;
         labelRegions(unassigned(warm)).regions.forEach((region) => {
           const yellowShare = count(region, yellow) / region.area;
           const bolt = hints.bolt && yellowShare >= 0.35 && region.cy >= S * 0.5 && region.area >= 24
-            && (!insideSun(region) || region.area >= 70);
+            && (!insideSun(region) || (region.area >= 70 && region.maxY - region.minY >= S * 0.12));
           if (bolt) {
             assign(region, 3);
             boltPixels.push(...region.pixels);
+            boltTop = Math.min(boltTop, region.minY);
+            boltBottom = Math.max(boltBottom, region.maxY + 1);
           } else if (insideSun(region)) {
             assign(region, 4); // loose sun rays peeking out from under a cloud
           }
@@ -4429,11 +4432,28 @@
           }
         }
 
+        // Clear the baked-in lightning shadow, including bits caught on passing drops.
+        // Keep the cloud rim, moon, and light precipitation pixels intact.
+        const rimBottom = boltTop + 2;
+        for (const index of boltPixels) {
+          const x = index % S;
+          const y = (index - x) / S;
+          for (let ny = Math.max(rimBottom, y - 2); ny <= Math.min(S - 1, y + 5); ny += 1) {
+            for (let nx = Math.max(0, x - 2); nx <= Math.min(S - 1, x + 6); nx += 1) {
+              const at = ny * S + nx;
+              if (!opaque[at] || role[at] > 1) continue;
+              const o = at * 4;
+              if (!dark[at] && !shadowy(at) && source[o] <= source[o + 2] + 35) continue;
+              // Preserve the drop bounds used for spacing and loop timing.
+              if (role[at] === 1) source[o + 3] = 0;
+              else role[at] = 5;
+            }
+          }
+        }
+
         const bodyData = new Uint8ClampedArray(N * 4);
         for (let index = 0; index < N; index += 1) {
-          if (!opaque[index]) continue;
-          // Bolts stay painted in the body so the cloud never shows a hole; the flash is drawn over them.
-          if (role[index] !== 0 && role[index] !== 3) continue;
+          if (!opaque[index] || role[index] !== 0) continue;
           const o = index * 4;
           bodyData[o] = source[o];
           bodyData[o + 1] = source[o + 1];
@@ -4441,9 +4461,10 @@
           bodyData[o + 3] = source[o + 3];
         }
 
-        // Where a drop or flake was drawn over the cloud or the moon, paint in what it was hiding,
+        // Where a drop, flake or bolt was drawn over the cloud or the moon, paint in what it was hiding,
         // so nothing gapes when it moves away.
-        const fixedAt = (index) => solid[index] && (role[index] === 0 || role[index] === 3 || (role[index] === 4 && !(sunInfo && sunInfo.turns)));
+        const fixedAt = (index) => solid[index] && (role[index] === 0 || (role[index] === 4 && !(sunInfo && sunInfo.turns)));
+        const moving = (index) => role[index] === 1 || role[index] === 2 || (role[index] === 3 && index < rimBottom * S);
         const look = (x, y, dx, dy) => {
           for (let step = 1; step <= 16; step += 1) {
             const nx = x + dx * step;
@@ -4451,13 +4472,13 @@
             if (nx < 0 || ny < 0 || nx >= S || ny >= S) return null;
             const next = ny * S + nx;
             if (fixedAt(next)) return [next, step];
-            if (role[next] !== 1 && role[next] !== 2) return null;
+            if (!moving(next)) return null;
           }
           return null;
         };
         const patched = [];
         for (let index = 0; index < N; index += 1) {
-          if (role[index] !== 1 && role[index] !== 2) continue;
+          if (!moving(index)) continue;
           const x = index % S;
           const y = (index - x) / S;
           const left = look(x, y, -1, 0);
@@ -4558,7 +4579,7 @@
           body: layerFromData(bodyData),
           rain: rainSprites.length ? { sprites: rainSprites, top: Math.max(0, topOf(rainSprites) - 4), bottom: Math.min(S, bottomOf(rainSprites) + 4), slope, loop: loopOf(rainSprites, bottomOf(rainSprites) - topOf(rainSprites) + 8) } : null,
           snow: snowSprites.length ? { sprites: snowSprites, top: Math.max(0, topOf(snowSprites) - 4), bottom: Math.min(S, bottomOf(snowSprites) + 5), loop: snowLoop } : null,
-          bolt: boltPixels.length ? { layer: layerFromData(copyPixels(source, boltPixels)) } : null,
+          bolt: boltPixels.length ? { layer: layerFromData(copyPixels(source, boltPixels)), top: boltTop, height: boltBottom - boltTop } : null,
           sun: sunInfo,
           debug: { role, opaque, notes }
         };
@@ -4567,24 +4588,36 @@
       const fraction = (value) => value - Math.floor(value);
       const hash = (index, salt) => fraction(Math.sin(index * 12.9898 + salt * 78.233) * 43758.5453);
 
-      // How bright the lightning is right now. Strikes come at uneven intervals, each a quick flicker.
-      function boltLevel(entry, seconds) {
+      // Reveal the original branches from the cloud down, then retract tip first.
+      function drawStrike(entry, seconds, x, y, scale, still) {
+        const { context, analysis: { bolt } } = entry;
         if (entry.nextStrike === undefined) entry.nextStrike = seconds + 0.4 + entry.phase * 2.4;
         if (seconds >= entry.nextStrike) {
           entry.strikeStart = seconds;
-          entry.strikeKind = Math.random();
           entry.nextStrike = seconds + 1.9 + Math.random() * 3.6;
         }
-        if (entry.strikeStart === undefined) return 0;
-        const local = (seconds - entry.strikeStart) / (entry.strikeKind < 0.4 ? 0.55 : 0.8);
-        if (local >= 1) return 0;
-        if (local < 0.07) return 1;
-        if (local < 0.14) return 0.12;
-        if (local < 0.26) return 0.92;
-        if (entry.strikeKind < 0.4) return Math.max(0, 0.6 * (1 - (local - 0.26) / 0.74));
-        if (local < 0.36) return 0.25;
-        if (local < 0.46) return 0.75;
-        return Math.max(0, 0.5 * (1 - (local - 0.46) / 0.54));
+        const age = seconds - (entry.strikeStart ?? -Infinity);
+        const reach = still ? 1 : Math.max(0, Math.min(1, age / 0.08, (0.52 - age) / 0.2));
+        const level = still ? 0 : reach * Math.exp(-Math.max(0, age - 0.1) * 7);
+        if (level !== entry.lastFlash) {
+          entry.wrap.style.setProperty("--fx-flash", level.toFixed(2));
+          entry.lastFlash = level;
+        }
+        if (!reach) return;
+        const height = Math.ceil(bolt.height * reach);
+        context.save();
+        if (!still) {
+          context.globalCompositeOperation = "source-atop";
+          context.globalAlpha = level * 0.2;
+          context.fillStyle = "#fffbe2";
+          context.fillRect(0, 0, S, S);
+          context.globalCompositeOperation = "source-over";
+          context.globalAlpha = 1;
+          context.shadowColor = "rgba(255, 244, 150, 0.95)";
+          context.shadowBlur = (2 + 7 * level) * scale;
+        }
+        context.drawImage(bolt.layer, 0, bolt.top, S, height, x, y + bolt.top, S, height);
+        context.restore();
       }
 
       // Rain and snow are drawn here first, so the band they fall through can begin and end softly.
@@ -4728,28 +4761,7 @@
           context.globalAlpha = 1;
         }
 
-        if (analysis.bolt && !still) {
-          const level = boltLevel(entry, seconds);
-          if (level > 0.01) {
-            context.save();
-            // The strike lights everything in the icon, then the bolt itself burns white-hot.
-            context.globalCompositeOperation = "source-atop";
-            context.globalAlpha = Math.min(1, level * 0.2);
-            context.fillStyle = "#fffbe2";
-            context.fillRect(0, 0, S, S);
-            context.globalCompositeOperation = "lighter";
-            context.globalAlpha = Math.min(1, level);
-            context.shadowColor = "rgba(255, 244, 150, 0.95)";
-            context.shadowBlur = 9 * scale;
-            context.drawImage(analysis.bolt.layer, driftX, driftY);
-            context.drawImage(analysis.bolt.layer, driftX, driftY);
-            context.restore();
-          }
-          if (level !== entry.lastFlash) {
-            entry.wrap.style.setProperty("--fx-flash", level.toFixed(2));
-            entry.lastFlash = level;
-          }
-        }
+        if (analysis.bolt) drawStrike(entry, seconds, driftX, driftY, scale, still);
       }
 
       function frame(now) {
